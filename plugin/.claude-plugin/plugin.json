@@ -1,0 +1,8 @@
+{
+  "name": "codeflow",
+  "version": "0.1.0",
+  "description": "Lean cross-model review, pre-code clarification, and real-surface verification for any git repository.",
+  "author": {
+    "name": "Richard M. Thompson"
+  }
+}
