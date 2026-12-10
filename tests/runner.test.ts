@@ -24,10 +24,16 @@ describe("SqliteTaskStore", () => {
     expect(() => store.createTask({ repo: "o/r", title: "Orphan", blocked_by: ["cf-missing"] })).toThrow(/not found/);
     expect(store.getTree().length).toBe(countBefore);
 
-    // Cycle detection: self, direct, transitive, AND child->parent hierarchy cycle
+    // Cycle detection: self, direct, transitive, child->parent, AND parent->child inherited cycle
     expect(() => store.addDep(c1.id, c1.id)).toThrow(/itself/);
     expect(() => store.addDep(c1.id, c2.id)).toThrow(/cycle/i);
     expect(() => store.addDep(c1.id, epic.id)).toThrow(/cycle/i);
+    expect(() => store.addDep(epic.id, c1.id)).toThrow(/cycle/i);
+
+    // Reject subdividing active/PR-bearing tasks
+    const active = store.createTask({ repo: "o/r", title: "Active" });
+    store.updateTask(active.id, { status: "running" });
+    expect(() => store.createTask({ repo: "o/r", title: "Sub", parent_id: active.id })).toThrow(/Cannot subdivide/);
 
     // Completing prereq unblocks c1
     store.updateTask(prereq.id, { status: "done" });
@@ -70,12 +76,27 @@ describe("Queue UI & HTTP API", () => {
         body: JSON.stringify({ repo: "richardmthompson/codeflow", title: "Ship UI", prompt: "Build queue" }),
       })).json();
 
-      // Reject unpatchable internal fields like log_path and status
+      // Reject unpatchable internal fields, non-numeric priorities, cross-origin CSRF, and text/plain mutations
       const badPatch = await fetch(`${base}/api/tasks/${created.id}`, {
         method: "PATCH", headers: { "content-type": "application/json" },
         body: JSON.stringify({ log_path: "/etc/passwd" }),
       });
       expect(badPatch.status).toBe(400);
+      const badPri = await fetch(`${base}/api/tasks/${created.id}`, {
+        method: "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ priority: "0\"><img src=x>" }),
+      });
+      expect(badPri.status).toBe(400);
+      const csrfText = await fetch(`${base}/api/tasks`, {
+        method: "POST", headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ repo: "o/r", title: "CSRF" }),
+      });
+      expect(csrfText.status).toBe(415);
+      const csrfOrigin = await fetch(`${base}/api/tasks`, {
+        method: "POST", headers: { "content-type": "application/json", origin: "https://evil.example" },
+        body: JSON.stringify({ repo: "o/r", title: "CSRF" }),
+      });
+      expect(csrfOrigin.status).toBe(403);
 
       // Reject symlink escaping logsDir
       const secretFile = join(dir, "secret.txt");

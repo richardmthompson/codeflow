@@ -88,8 +88,15 @@ export function buildPrBody(opts: {
 
 const logLine = (p: string, m: string) => appendFileSync(p, `[${new Date().toISOString()}] ${m}\n`);
 const isCancelled = (s: TaskStore, id: string) => {
-  const t = flattenTree(s.getTree()).find((x) => x.id === id);
-  return !t || (t.status !== "running" && t.status !== "reviewing");
+  const all = new Map(flattenTree(s.getTree()).map((x) => [x.id, x]));
+  const leaf = all.get(id);
+  if (!leaf || (leaf.status !== "running" && leaf.status !== "reviewing")) return true;
+  for (let p = leaf.parent_id; p;) {
+    const anc = all.get(p);
+    if (!anc || anc.status !== "queued") return true;
+    p = anc.parent_id;
+  }
+  return false;
 };
 const runQuick = (cmd: string[], cwd: string) => {
   const r = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
@@ -143,12 +150,7 @@ export async function runLogged(opts: {
 
 async function notifyTelegram(cfg: WorkerConfig, text: string) {
   if (!cfg.telegramToken || !cfg.telegramChatId) return;
-  try {
-    await fetch(`https://api.telegram.org/bot${cfg.telegramToken}/sendMessage`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: cfg.telegramChatId, text }),
-    });
-  } catch {}
+  try { await fetch(`https://api.telegram.org/bot${cfg.telegramToken}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: cfg.telegramChatId, text }) }); } catch {}
 }
 
 function defaultAgentCmd(cfg: WorkerConfig, cwd: string): string[] {
@@ -298,12 +300,22 @@ export async function runTask(
     if (pushRes.cancelled) return current();
     if (pushRes.code !== 0) return fail(`git push failed (exit ${pushRes.code})`);
     if (checkCancel()) return current();
-    const existing = runQuick(["gh", "pr", "view", branch, "--json", "url,number"], worktree);
+    const existing = runQuick(["gh", "pr", "view", branch, "--json", "url,number,state,isDraft"], worktree);
+    let reused = false;
     if (existing.code === 0 && existing.stdout) {
-      const { url, number } = JSON.parse(existing.stdout) as { url: string; number: number };
-      prUrl = url;
-      if (SLUG_RE.test(task.repo)) runQuick(["gh", "api", "-X", "PATCH", `repos/${task.repo}/pulls/${number}`, "-f", `title=${task.title}`, "-f", `body=${prBody}`], worktree);
-    } else {
+      const { url, number, state, isDraft } = JSON.parse(existing.stdout) as { url: string; number: number; state: string; isDraft: boolean };
+      if (state === "OPEN") {
+        reused = true;
+        prUrl = url;
+        if (SLUG_RE.test(task.repo)) runQuick(["gh", "api", "-X", "PATCH", `repos/${task.repo}/pulls/${number}`, "-f", `title=${task.title}`, "-f", `body=${prBody}`], worktree);
+        if (reviewBlocked && !isDraft) {
+          if (runQuick(["gh", "pr", "ready", "--undo", prUrl], worktree).code !== 0) return fail("Failed to convert PR to draft", "blocked", prUrl);
+        } else if (!reviewBlocked && isDraft) {
+          if (runQuick(["gh", "pr", "ready", prUrl], worktree).code !== 0) return fail("Failed to mark draft PR ready", "blocked", prUrl);
+        }
+      }
+    }
+    if (!reused) {
       const prArgs = ["gh", "pr", "create", "--head", branch, "--title", task.title, "--body", prBody, ...(reviewBlocked ? ["--draft"] : [])];
       const prRes = await runLogged({ cmd: prArgs, cwd: worktree, logPath, timeoutMs: 60_000, checkCancel });
       if (prRes.cancelled) return current();
@@ -320,22 +332,27 @@ export async function runTask(
   return doneTask;
 }
 
-export function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
+async function runAsyncBounded(cmd: string[], cwd: string, timeoutMs = 15_000) {
+  const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+  const t = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} }, timeoutMs);
+  const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+  clearTimeout(t);
+  return { code, stdout: stdout.trim() };
+}
+
+export async function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
   for (const t of flattenTree(store.getTree()).filter((x) => x.status === "pr_open" && x.pr_url)) {
-    const res = runQuick(["gh", "pr", "view", t.pr_url!, "--json", "state"], cfg.reposDir);
+    const res = await runAsyncBounded(["gh", "pr", "view", t.pr_url!, "--json", "state"], cfg.reposDir);
     if (res.code !== 0) continue;
     try {
       const { state } = JSON.parse(res.stdout) as { state?: string };
-      if (state === "MERGED" || state === "CLOSED") {
-        const repoDir = join(cfg.reposDir, sanitizeRepoDirName(t.repo));
-        if (existsSync(repoDir)) {
-          runQuick(["git", "worktree", "remove", "--force", join(cfg.worktreesDir, t.id)], repoDir);
-          runQuick(["git", "worktree", "prune"], repoDir);
-        }
-        store.updateTask(t.id, state === "MERGED"
-          ? { status: "done", step: null, notes: "PR merged on GitHub" }
-          : { status: "failed", step: null, notes: "PR closed without merge" });
+      if (state !== "MERGED" && state !== "CLOSED") continue;
+      const repoDir = join(cfg.reposDir, sanitizeRepoDirName(t.repo));
+      if (existsSync(repoDir)) {
+        await runAsyncBounded(["git", "worktree", "remove", "--force", join(cfg.worktreesDir, t.id)], repoDir);
+        await runAsyncBounded(["git", "worktree", "prune"], repoDir);
       }
+      store.updateTask(t.id, state === "MERGED" ? { status: "done", step: null, notes: "PR merged on GitHub" } : { status: "failed", step: null, notes: "PR closed without merge" });
     } catch {}
   }
 }
@@ -364,8 +381,9 @@ async function main() {
         .finally(() => activeRepos.delete(task.repo));
     }
   };
+  let reconciling = false;
   setInterval(tick, cfg.pollMs);
-  setInterval(() => reconcileOpenPrs(store, cfg), cfg.reconcileMs);
+  setInterval(() => { if (!reconciling) { reconciling = true; reconcileOpenPrs(store, cfg).catch(() => {}).finally(() => { reconciling = false; }); } }, cfg.reconcileMs);
   tick();
 }
 
