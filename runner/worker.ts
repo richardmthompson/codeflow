@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -12,29 +13,28 @@ export interface WorkerConfig {
 }
 
 export function loadWorkerConfig(env: Record<string, string | undefined> = process.env): WorkerConfig {
-  const home = homedir();
-  const builder = env.CODEFLOW_BUILDER === "codex" ? "codex" : "claude";
+  const home = homedir(), builder = env.CODEFLOW_BUILDER === "codex" ? "codex" : "claude";
   return {
     reposDir: env.CODEFLOW_REPOS_DIR || join(home, "repos"),
     worktreesDir: env.CODEFLOW_WORKTREES_DIR || join(home, "worktrees"),
     logsDir: env.CODEFLOW_LOGS_DIR || join(home, ".codeflow", "logs"),
     reviewDiffPath: env.CODEFLOW_REVIEW_DIFF || join(import.meta.dir, "../bin/review-diff.ts"),
-    builder,
-    model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"),
+    builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"),
     effort: env.CODEFLOW_EFFORT || "high",
     pollMs: Number(env.CODEFLOW_POLL_MS) || 5000,
     reconcileMs: Number(env.CODEFLOW_RECONCILE_MS) || 60_000,
     taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 1_800_000,
     maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
-    telegramToken: env.CODEFLOW_TELEGRAM_TOKEN,
-    telegramChatId: env.CODEFLOW_TELEGRAM_CHAT_ID,
+    telegramToken: env.CODEFLOW_TELEGRAM_TOKEN, telegramChatId: env.CODEFLOW_TELEGRAM_CHAT_ID,
   };
 }
 
 const SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 export function sanitizeRepoDirName(repo: string): string {
   if (SLUG_RE.test(repo)) return repo.replace("/", "__");
-  if (repo.startsWith("/") && existsSync(repo)) return basename(repo).replace(/[^A-Za-z0-9._-]/g, "_");
+  if (repo.startsWith("/") && existsSync(repo)) {
+    return `${basename(repo).replace(/[^A-Za-z0-9._-]/g, "_")}_${createHash("sha256").update(repo).digest("hex").slice(0, 8)}`;
+  }
   throw new Error(`Invalid repo identifier: '${repo}' (expected 'owner/name')`);
 }
 export function resolveRepoUrl(repo: string): string {
@@ -59,10 +59,7 @@ export function detectTestCmd(worktree: string): string | null {
 export function buildAgentPrompt(task: Task, parent?: Task | null): string {
   const lines = [`Task: ${task.title}`];
   if (task.prompt.trim()) lines.push("", task.prompt.trim());
-  if (parent) {
-    lines.push("", `Parent context: ${parent.title}`);
-    if (parent.prompt.trim()) lines.push(parent.prompt.trim());
-  }
+  if (parent) { lines.push("", `Parent context: ${parent.title}`); if (parent.prompt.trim()) lines.push(parent.prompt.trim()); }
   lines.push(
     "", "Constraints:",
     "- Implement cleanly and minimally on the current git branch; add focused tests.",
@@ -89,9 +86,9 @@ export function buildPrBody(opts: {
   return full.split(/\s+/).length > 290 ? full.slice(0, 1800) : full;
 }
 
-const logLine = (logPath: string, msg: string) => appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`);
-const isCancelled = (store: TaskStore, id: string) => {
-  const t = flattenTree(store.getTree()).find((x) => x.id === id);
+const logLine = (p: string, m: string) => appendFileSync(p, `[${new Date().toISOString()}] ${m}\n`);
+const isCancelled = (s: TaskStore, id: string) => {
+  const t = flattenTree(s.getTree()).find((x) => x.id === id);
   return !t || (t.status !== "running" && t.status !== "reviewing");
 };
 const runQuick = (cmd: string[], cwd: string) => {
@@ -105,6 +102,7 @@ export async function runLogged(opts: {
   cmd: string[]; cwd: string; logPath: string; timeoutMs: number;
   stdinText?: string; env?: Record<string, string | undefined>; checkCancel?: () => boolean;
 }): Promise<SpawnResult> {
+  if (opts.checkCancel?.()) return { code: -1, stdout: "", stderr: "", cancelled: true };
   const useSetsid = process.platform === "linux" && existsSync("/usr/bin/setsid");
   const proc = Bun.spawn(useSetsid ? ["/usr/bin/setsid", ...opts.cmd] : opts.cmd, {
     cwd: opts.cwd, env: { ...process.env, ...opts.env },
@@ -134,11 +132,12 @@ export async function runLogged(opts: {
     killTimer = setTimeout(() => killGroup("SIGKILL"), 5000);
   };
   const timeoutTimer = setTimeout(() => terminate("timeout"), opts.timeoutMs);
-  const cancelTimer = opts.checkCancel ? setInterval(() => { if (opts.checkCancel!()) terminate("cancel"); }, 2000) : undefined;
+  const cancelTimer = opts.checkCancel ? setInterval(() => { if (opts.checkCancel!()) terminate("cancel"); }, 1000) : undefined;
   const [code] = await Promise.all([proc.exited, drain(proc.stdout, false), drain(proc.stderr, true)]);
   clearTimeout(timeoutTimer);
   if (cancelTimer) clearInterval(cancelTimer);
   if (killTimer) clearTimeout(killTimer);
+  if (!cancelled && opts.checkCancel?.()) cancelled = true;
   return { code, stdout, stderr, timedOut, cancelled };
 }
 
@@ -153,13 +152,8 @@ async function notifyTelegram(cfg: WorkerConfig, text: string) {
 }
 
 function defaultAgentCmd(cfg: WorkerConfig, cwd: string): string[] {
-  if (cfg.builder === "codex") {
-    return ["codex", "exec", "--full-auto", "-C", cwd, "-c", `model="${cfg.model}"`, "-c", `model_reasoning_effort="${cfg.effort}"`, "-"];
-  }
-  const cmd = ["claude", "-p", "--dangerously-skip-permissions"];
-  if (cfg.model) cmd.push("--model", cfg.model);
-  if (cfg.effort) cmd.push("--effort", cfg.effort);
-  return cmd;
+  if (cfg.builder === "codex") return ["codex", "exec", "--full-auto", "-C", cwd, "-c", `model="${cfg.model}"`, "-c", `model_reasoning_effort="${cfg.effort}"`, "-"];
+  return ["claude", "-p", "--dangerously-skip-permissions", ...(cfg.model ? ["--model", cfg.model] : []), ...(cfg.effort ? ["--effort", cfg.effort] : [])];
 }
 
 export async function runTask(
@@ -167,156 +161,160 @@ export async function runTask(
   opts?: { dryPublish?: boolean; agentCmd?: (cwd: string) => string[] },
 ): Promise<Task> {
   const started = Date.now();
-  mkdirSync(cfg.reposDir, { recursive: true });
-  mkdirSync(cfg.worktreesDir, { recursive: true });
-  mkdirSync(cfg.logsDir, { recursive: true });
-  const logPath = join(cfg.logsDir, `${task.id}.log`);
-  const branch = `task/${task.id}`;
-  const repoDir = join(cfg.reposDir, sanitizeRepoDirName(task.repo));
-  const worktree = join(cfg.worktreesDir, task.id);
+  mkdirSync(cfg.reposDir, { recursive: true }); mkdirSync(cfg.worktreesDir, { recursive: true }); mkdirSync(cfg.logsDir, { recursive: true });
+  const logPath = join(cfg.logsDir, `${task.id}.log`), branch = `task/${task.id}`;
+  const expectedUrl = resolveRepoUrl(task.repo), repoDir = join(cfg.reposDir, sanitizeRepoDirName(task.repo)), worktree = join(cfg.worktreesDir, task.id);
   writeFileSync(logPath, `[${new Date().toISOString()}] === Starting ${task.id}: ${task.title} (${task.repo}) ===\n`);
 
   const checkCancel = () => isCancelled(store, task.id);
+  const current = () => flattenTree(store.getTree()).find((t) => t.id === task.id) ?? task;
   const fail = async (notes: string, status: "failed" | "blocked" = "failed", prUrl?: string) => {
-    if (checkCancel()) return flattenTree(store.getTree()).find((t) => t.id === task.id) ?? task;
+    if (checkCancel()) return current();
     logLine(logPath, `FINAL [${status}]: ${notes}`);
-    const updated = store.updateTask(task.id, {
-      status, step: null, notes, duration_ms: Date.now() - started, ...(prUrl ? { pr_url: prUrl } : {}),
-    });
+    const updated = store.updateTask(task.id, { status, step: null, notes, duration_ms: Date.now() - started, ...(prUrl ? { pr_url: prUrl } : {}) });
     await notifyTelegram(cfg, `codeflow [${status}] ${task.repo} — ${task.title}\n${notes}${prUrl ? `\n${prUrl}` : ""}`);
     return updated;
   };
+  const setStep = (step: string, status?: "running" | "reviewing") => {
+    if (checkCancel()) return false;
+    store.updateTask(task.id, status ? { status, step } : { step });
+    return true;
+  };
   const runAgent = (prompt: string) => runLogged({
     cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree),
-    cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs,
-    stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
+    cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
   });
 
   store.updateTask(task.id, { status: "running", step: "prepare", branch, log_path: logPath, notes: null });
 
-  // 1. Prepare mirror + fresh worktree
+  // 1. Prepare mirror + fresh worktree (verify origin URL before reuse)
   if (!existsSync(repoDir)) {
-    const c = await runLogged({ cmd: ["git", "clone", resolveRepoUrl(task.repo), repoDir], cwd: cfg.reposDir, logPath, timeoutMs: 300_000, checkCancel });
-    if (c.cancelled) return task;
+    const c = await runLogged({ cmd: ["git", "clone", expectedUrl, repoDir], cwd: cfg.reposDir, logPath, timeoutMs: 300_000, checkCancel });
+    if (c.cancelled) return current();
     if (c.code !== 0) return fail(`git clone failed (exit ${c.code})`);
+  } else {
+    const origin = runQuick(["git", "remote", "get-url", "origin"], repoDir).stdout;
+    if (origin !== expectedUrl) return fail(`Checkout origin mismatch: expected '${expectedUrl}', found '${origin}'`);
   }
   const fetchRes = await runLogged({ cmd: ["git", "fetch", "origin", "--prune"], cwd: repoDir, logPath, timeoutMs: 120_000, checkCancel });
-  if (fetchRes.cancelled) return task;
+  if (fetchRes.cancelled) return current();
   if (fetchRes.code !== 0) return fail(`git fetch failed (exit ${fetchRes.code})`);
 
   const baseRef = runQuick(["git", "rev-parse", "--verify", "--quiet", "origin/main"], repoDir).code === 0 ? "origin/main" : "origin/master";
   runQuick(["git", "worktree", "remove", "--force", worktree], repoDir);
   runQuick(["git", "worktree", "prune"], repoDir);
   const wtRes = await runLogged({ cmd: ["git", "worktree", "add", "-B", branch, worktree, baseRef], cwd: repoDir, logPath, timeoutMs: 60_000, checkCancel });
-  if (wtRes.cancelled) return task;
+  if (wtRes.cancelled) return current();
   if (wtRes.code !== 0) return fail(`git worktree add failed (exit ${wtRes.code})`);
 
   // 2. Build turn
-  store.updateTask(task.id, { step: "build" });
+  if (!setStep("build")) return current();
   const parent = task.parent_id ? flattenTree(store.getTree()).find((t) => t.id === task.parent_id) : null;
   logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort})...`);
   const buildRes = await runAgent(buildAgentPrompt(task, parent));
-  if (buildRes.cancelled) return task;
+  if (buildRes.cancelled) return current();
   if (buildRes.timedOut) return fail(`Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m`);
   if (buildRes.code !== 0) return fail(`Builder exited ${buildRes.code}`);
 
   // 3. Test (with max 1 targeted fix turn)
-  store.updateTask(task.id, { step: "test" });
+  if (!setStep("test")) return current();
   const testCmd = detectTestCmd(worktree);
-  const runTests = async () => {
-    if (!testCmd) return { code: 0, stdout: "", stderr: "", cancelled: false };
-    logLine(logPath, `Running tests: ${testCmd}`);
-    return runLogged({ cmd: ["bash", "-eu", "-o", "pipefail", "-c", testCmd], cwd: worktree, logPath, timeoutMs: 600_000, checkCancel });
-  };
+  const runTests = async () => testCmd
+    ? (logLine(logPath, `Running tests: ${testCmd}`), runLogged({ cmd: ["bash", "-eu", "-o", "pipefail", "-c", testCmd], cwd: worktree, logPath, timeoutMs: 600_000, checkCancel }))
+    : { code: 0, stdout: "", stderr: "", cancelled: checkCancel() };
   let testRes = await runTests();
-  if (testRes.cancelled) return task;
+  if (testRes.cancelled) return current();
   if (testRes.code !== 0) {
     logLine(logPath, "Tests failed — running 1 targeted fix turn...");
-    const tail = `${testRes.stdout}\n${testRes.stderr}`.slice(-4000);
-    const fixRes = await runAgent(`Tests failed for \`${testCmd}\`. Fix failures cleanly without weakening assertions.\n\nOutput:\n${tail}`);
-    if (fixRes.cancelled) return task;
+    const fixRes = await runAgent(`Tests failed for \`${testCmd}\`. Fix failures cleanly without weakening assertions.\n\nOutput:\n${`${testRes.stdout}\n${testRes.stderr}`.slice(-4000)}`);
+    if (fixRes.cancelled) return current();
     if (fixRes.code !== 0) return fail(`Test fix turn failed (exit ${fixRes.code})`);
     testRes = await runTests();
-    if (testRes.cancelled) return task;
+    if (testRes.cancelled) return current();
     if (testRes.code !== 0) return fail(`Tests still failing after fix turn (exit ${testRes.code})`);
   }
 
-  const commitChanges = (msg: string) => {
-    if (!runQuick(["git", "status", "--porcelain"], worktree).stdout) return false;
-    runQuick(["git", "add", "-A"], worktree);
-    return runQuick(["git", "commit", "-m", msg], worktree).code === 0;
+  const commitAll = (msg: string): string | null => {
+    if (!runQuick(["git", "status", "--porcelain"], worktree).stdout) return null;
+    const addRes = runQuick(["git", "add", "-A"], worktree);
+    if (addRes.code !== 0) return `git add failed: ${addRes.stderr.slice(0, 160)}`;
+    const cmRes = runQuick(["git", "commit", "-m", msg], worktree);
+    if (cmRes.code !== 0) return `git commit failed: ${cmRes.stderr.slice(0, 160)}`;
+    return runQuick(["git", "status", "--porcelain"], worktree).stdout ? "Worktree remained dirty after commit" : null;
   };
-  commitChanges(task.title.slice(0, 72));
-  if (Number(runQuick(["git", "rev-list", "--count", `${baseRef}..HEAD`], worktree).stdout || "0") === 0) {
-    return fail("No code changes were produced");
-  }
+  const cmErr = commitAll(task.title.slice(0, 72));
+  if (cmErr) return fail(cmErr);
+  if (Number(runQuick(["git", "rev-list", "--count", `${baseRef}..HEAD`], worktree).stdout || "0") === 0) return fail("No code changes were produced");
 
-  // 4. Cross-model review (max 1 fix turn + 1 delta re-review)
-  store.updateTask(task.id, { step: "review" });
+  // 4. Cross-model review (fail-closed; max 1 fix turn + 1 delta re-review)
+  if (!setStep("review")) return current();
   const reviewer = cfg.builder === "claude" ? "codex" : "claude";
-  let reviewStatus = "SKIPPED", reviewSummary = "", riskyFiles: string[] = [], nonTestLines: number | undefined;
-  let reviewBlocked = false;
+  let reviewStatus = "", reviewSummary = "", riskyFiles: string[] = [], nonTestLines: number | undefined, reviewBlocked = false;
   const checkRes = runQuick(["bun", cfg.reviewDiffPath, "--base", baseRef, "--check-only", "--json", "--cwd", worktree], worktree);
-  if (checkRes.code === 0) {
-    try {
-      const check = JSON.parse(checkRes.stdout);
-      riskyFiles = check.riskyFiles ?? [];
-      nonTestLines = check.nonTestLines;
-      if (check.status === "REQUIRED") {
-        store.updateTask(task.id, { status: "reviewing", step: "review" });
-        const runReview = () => runLogged({
-          cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--cwd", worktree],
-          cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
-        });
-        let rev = await runReview();
-        if (rev.cancelled) return task;
-        if (rev.code === 0) { reviewStatus = `PASS (${reviewer})`; reviewSummary = rev.stdout.slice(-1200); }
-        else if (rev.code === 1) {
-          logLine(logPath, `Cross-model review (${reviewer}) found CRITICALs — 1 fix turn + delta re-review...`);
-          const fixRes = await runAgent(`Address all [CRITICAL] findings from the review below, keeping diff minimal.\n\n${rev.stdout.slice(-6000)}`);
-          if (fixRes.cancelled) return task;
-          const retest = await runTests();
-          if (retest.cancelled) return task;
-          if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
-          commitChanges(`fix: address ${reviewer} review findings`);
-          rev = await runReview();
-          if (rev.cancelled) return task;
-          reviewSummary = rev.stdout.slice(-1200);
-          if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
-          else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
-        } else { reviewStatus = `ERROR (${reviewer} exit ${rev.code})`; reviewSummary = rev.stderr.slice(-600); reviewBlocked = true; }
-      } else reviewStatus = `SKIPPED (${check.reason})`;
-    } catch { reviewStatus = "SKIPPED (parse)"; }
+  let check: { status?: string; reason?: string; riskyFiles?: string[]; nonTestLines?: number } | null = null;
+  if (checkRes.code === 0) { try { check = JSON.parse(checkRes.stdout); } catch {} }
+  if (!check || (check.status !== "SKIPPED" && check.status !== "REQUIRED")) {
+    reviewStatus = `ERROR (review-diff check failed: exit ${checkRes.code})`;
+    reviewSummary = checkRes.stderr.slice(-600);
+    reviewBlocked = true;
+  } else {
+    riskyFiles = check.riskyFiles ?? [];
+    nonTestLines = check.nonTestLines;
+    if (check.status === "SKIPPED") { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
+    else {
+      if (!setStep("review", "reviewing")) return current();
+      const runReview = () => runLogged({
+        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--cwd", worktree],
+        cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
+      });
+      let rev = await runReview();
+      if (rev.cancelled) return current();
+      if (rev.code === 0) { reviewStatus = `PASS (${reviewer})`; reviewSummary = rev.stdout.slice(-1200); }
+      else if (rev.code === 1) {
+        logLine(logPath, `Cross-model review (${reviewer}) found CRITICALs — 1 fix turn + delta re-review...`);
+        const fixRes = await runAgent(`Address all [CRITICAL] findings from the review below, keeping diff minimal.\n\n${rev.stdout.slice(-6000)}`);
+        if (fixRes.cancelled) return current();
+        const retest = await runTests();
+        if (retest.cancelled) return current();
+        if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
+        const fixCmErr = commitAll(`fix: address ${reviewer} review findings`);
+        if (fixCmErr) return fail(fixCmErr);
+        rev = await runReview();
+        if (rev.cancelled) return current();
+        reviewSummary = rev.stdout.slice(-1200);
+        if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
+        else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
+      } else { reviewStatus = `ERROR (${reviewer} exit ${rev.code})`; reviewSummary = rev.stderr.slice(-600); reviewBlocked = true; }
+    }
   }
 
-  // 5. Publish branch + PR
-  store.updateTask(task.id, { step: "publish" });
+  // 5. Publish branch + PR (require clean worktree & not cancelled)
+  if (!setStep("publish")) return current();
+  if (runQuick(["git", "status", "--porcelain"], worktree).stdout) return fail("Refusing to publish dirty worktree");
   const prBody = buildPrBody({ task, testCmd, testPassed: true, reviewStatus, reviewSummary, riskyFiles, nonTestLines });
   let prUrl = "";
   if (!opts?.dryPublish) {
     const pushRes = await runLogged({ cmd: ["git", "push", "-u", "origin", branch, "--force-with-lease"], cwd: worktree, logPath, timeoutMs: 120_000, checkCancel });
-    if (pushRes.cancelled) return task;
+    if (pushRes.cancelled) return current();
     if (pushRes.code !== 0) return fail(`git push failed (exit ${pushRes.code})`);
+    if (checkCancel()) return current();
     const existing = runQuick(["gh", "pr", "view", branch, "--json", "url,number"], worktree);
     if (existing.code === 0 && existing.stdout) {
       const { url, number } = JSON.parse(existing.stdout) as { url: string; number: number };
       prUrl = url;
-      if (SLUG_RE.test(task.repo)) {
-        runQuick(["gh", "api", "-X", "PATCH", `repos/${task.repo}/pulls/${number}`, "-f", `title=${task.title}`, "-f", `body=${prBody}`], worktree);
-      }
+      if (SLUG_RE.test(task.repo)) runQuick(["gh", "api", "-X", "PATCH", `repos/${task.repo}/pulls/${number}`, "-f", `title=${task.title}`, "-f", `body=${prBody}`], worktree);
     } else {
-      const prArgs = ["gh", "pr", "create", "--head", branch, "--title", task.title, "--body", prBody];
-      if (reviewBlocked) prArgs.push("--draft");
+      const prArgs = ["gh", "pr", "create", "--head", branch, "--title", task.title, "--body", prBody, ...(reviewBlocked ? ["--draft"] : [])];
       const prRes = await runLogged({ cmd: prArgs, cwd: worktree, logPath, timeoutMs: 60_000, checkCancel });
+      if (prRes.cancelled) return current();
       if (prRes.code !== 0) return fail(`gh pr create failed: ${prRes.stderr.slice(0, 200)}`);
       prUrl = prRes.stdout.trim().split("\n").pop()?.trim() || "";
     }
   }
 
+  if (checkCancel()) return current();
   if (reviewBlocked) return fail(`Unresolved review findings (${reviewStatus})`, "blocked", prUrl);
-  const doneTask = store.updateTask(task.id, {
-    status: "pr_open", step: null, pr_url: prUrl || null, branch, duration_ms: Date.now() - started, notes: reviewStatus,
-  });
+  const doneTask = store.updateTask(task.id, { status: "pr_open", step: null, pr_url: prUrl || null, branch, duration_ms: Date.now() - started, notes: reviewStatus });
   logLine(logPath, `PR OPEN: ${prUrl || "(dryPublish)"}`);
   await notifyTelegram(cfg, `codeflow [PR ready] ${task.repo} — ${task.title}\n${reviewStatus}\n${prUrl}`);
   return doneTask;
@@ -344,21 +342,16 @@ export function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
 
 export function recoverInterrupted(store: TaskStore) {
   for (const t of flattenTree(store.getTree())) {
-    if (t.status === "running" || t.status === "reviewing") {
-      store.updateTask(t.id, { status: "failed", step: null, notes: "Interrupted by worker restart" });
-    }
+    if (t.status === "running" || t.status === "reviewing") store.updateTask(t.id, { status: "failed", step: null, notes: "Interrupted by worker restart" });
   }
 }
 
 async function main() {
   const cfg = loadWorkerConfig();
-  mkdirSync(cfg.reposDir, { recursive: true });
-  mkdirSync(cfg.worktreesDir, { recursive: true });
-  mkdirSync(cfg.logsDir, { recursive: true });
+  mkdirSync(cfg.reposDir, { recursive: true }); mkdirSync(cfg.worktreesDir, { recursive: true }); mkdirSync(cfg.logsDir, { recursive: true });
   const store = new SqliteTaskStore();
   recoverInterrupted(store);
   console.log(`codeflow worker started (builder=${cfg.builder}, model=${cfg.model}, maxConcurrent=${cfg.maxConcurrent})`);
-
   const activeRepos = new Set<string>();
   const tick = () => {
     if (activeRepos.size >= cfg.maxConcurrent) return;

@@ -1,14 +1,11 @@
 #!/usr/bin/env bun
-import { existsSync, openSync, readSync, closeSync, statSync } from "node:fs";
-import { flattenTree, SqliteTaskStore, type Task, type TaskStore } from "./store.ts";
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
+import { flattenTree, SqliteTaskStore, type Task, type TaskPatch, type TaskStore } from "./store.ts";
 
 export interface QueueView {
-  needs_you: Task[];
-  working: Task[];
-  ready: Task[];
-  blocked: Task[];
-  done: Task[];
-  repos: string[];
+  needs_you: Task[]; working: Task[]; ready: Task[]; blocked: Task[]; done: Task[]; repos: string[];
 }
 
 export function buildQueueView(store: TaskStore): QueueView {
@@ -32,6 +29,16 @@ function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 }
 
+/** Resolves a task log strictly inside logsDir, enforcing symlink containment. */
+export function resolveSafeLogPath(taskId: string, logsDir: string): string | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(taskId) || !existsSync(logsDir)) return null;
+  const candidate = join(logsDir, `${taskId}.log`);
+  if (!existsSync(candidate)) return null;
+  const baseReal = realpathSync(logsDir);
+  const fileReal = realpathSync(candidate);
+  return fileReal.startsWith(baseReal + sep) ? fileReal : null;
+}
+
 function readTail(path: string | null, maxBytes = 32_768): string {
   if (!path || !existsSync(path)) return "";
   const size = statSync(path).size;
@@ -44,7 +51,7 @@ function readTail(path: string | null, maxBytes = 32_768): string {
   } finally { closeSync(fd); }
 }
 
-function streamTaskLogs(store: TaskStore, id: string): Response {
+function streamTaskLogs(store: TaskStore, id: string, logsDir: string): Response {
   const find = () => flattenTree(store.getTree()).find((t) => t.id === id);
   if (!find()) return json({ error: "Task not found" }, 404);
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -56,11 +63,12 @@ function streamTaskLogs(store: TaskStore, id: string): Response {
       const poll = () => {
         const task = find();
         if (!task) { clearInterval(timer); ctrl.close(); return; }
-        if (task.log_path && existsSync(task.log_path)) {
-          const size = statSync(task.log_path).size;
+        const safePath = resolveSafeLogPath(id, logsDir);
+        if (safePath) {
+          const size = statSync(safePath).size;
           if (size < offset) offset = 0;
           if (size > offset) {
-            const fd = openSync(task.log_path, "r");
+            const fd = openSync(safePath, "r");
             try {
               const buf = Buffer.alloc(size - offset);
               readSync(fd, buf, 0, buf.length, offset);
@@ -79,6 +87,17 @@ function streamTaskLogs(store: TaskStore, id: string): Response {
   return new Response(stream, {
     headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" },
   });
+}
+
+const PUBLIC_PATCH_KEYS: (keyof TaskPatch)[] = ["title", "prompt", "priority", "notes"];
+function sanitizePublicPatch(raw: unknown): TaskPatch {
+  if (!raw || typeof raw !== "object") throw new Error("Invalid patch body");
+  const src = raw as Record<string, unknown>, out: TaskPatch = {};
+  for (const k of Object.keys(src)) {
+    if (!PUBLIC_PATCH_KEYS.includes(k as keyof TaskPatch)) throw new Error(`Field '${k}' is not patchable via API`);
+    (out as Record<string, unknown>)[k] = src[k];
+  }
+  return out;
 }
 
 const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -118,7 +137,7 @@ form{display:flex;flex-direction:column;gap:8px}textarea{min-height:80px;resize:
     <button type="submit" class="pri">Enqueue</button>
   </form>
 </aside></main><script>
-let mode="queue",es=null,activeLogId=null;
+let mode="queue",es=null;
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const safeUrl=u=>typeof u==="string"&&u.startsWith("https://")?u:"";
 const api=(p,o)=>fetch(p,{headers:{"content-type":"application/json"},...o}).then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d});
@@ -156,7 +175,7 @@ function toggleView(){mode=mode==="queue"?"tree":"queue";document.getElementById
 async function act(id,a){await api("/api/tasks/"+id+"/"+a,{method:"POST"});refresh();}
 async function reorder(id,p){await api("/api/tasks/"+id,{method:"PATCH",body:JSON.stringify({priority:p})});refresh();}
 function watchLog(id){
-  if(es)es.close();activeLogId=id;const lb=document.getElementById("logbox");lb.style.display="block";lb.textContent="=== Streaming "+id+" ===\\n";
+  if(es)es.close();const lb=document.getElementById("logbox");lb.style.display="block";lb.textContent="=== Streaming "+id+" ===\\n";
   es=new EventSource("/api/tasks/"+id+"/logs");
   es.addEventListener("log",e=>{lb.textContent+=JSON.parse(e.data);lb.scrollTop=lb.scrollHeight;});
   es.addEventListener("status",e=>{const s=JSON.parse(e.data);if(["done","failed","pr_open","blocked"].includes(s.status)&&es){es.close();refresh();}});
@@ -171,15 +190,15 @@ document.getElementById("addForm").onsubmit=async e=>{
 refresh();setInterval(refresh,3000);
 </script></body></html>`;
 
-export function createUiServer(store: TaskStore, opts?: { host?: string; port?: number }) {
+export function createUiServer(store: TaskStore, opts?: { host?: string; port?: number; logsDir?: string }) {
   const hostname = opts?.host ?? process.env.CODEFLOW_HOST ?? "100.111.237.75";
   const port = opts?.port ?? (Number(process.env.CODEFLOW_PORT) || 8780);
+  const logsDir = opts?.logsDir ?? process.env.CODEFLOW_LOGS_DIR ?? join(homedir(), ".codeflow", "logs");
   return Bun.serve({
     hostname,
     port,
     async fetch(req) {
-      const url = new URL(req.url);
-      const { pathname } = url;
+      const url = new URL(req.url), { pathname } = url;
       try {
         if (req.method === "GET" && pathname === "/") return new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
         if (req.method === "GET" && pathname === "/api/health") return json({ ok: true, count: flattenTree(store.getTree()).length });
@@ -193,17 +212,16 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
           const [, id, sub] = m;
           if (!sub && req.method === "GET") {
             const task = flattenTree(store.getTree()).find((t) => t.id === id);
-            return task ? json({ ...task, log_tail: readTail(task.log_path) }) : json({ error: "Not found" }, 404);
+            return task ? json({ ...task, log_tail: readTail(resolveSafeLogPath(id, logsDir)) }) : json({ error: "Not found" }, 404);
           }
-          if (!sub && req.method === "PATCH") return json(store.updateTask(id, await req.json()));
+          if (!sub && req.method === "PATCH") return json(store.updateTask(id, sanitizePublicPatch(await req.json())));
           if (sub === "dep" && req.method === "POST") {
-            const { blocked_by } = (await req.json()) as { blocked_by: string };
-            store.addDep(id, blocked_by);
+            store.addDep(id, ((await req.json()) as { blocked_by: string }).blocked_by);
             return json({ ok: true });
           }
           if (sub === "cancel" && req.method === "POST") return json(store.updateTask(id, { status: "blocked", step: null, notes: "Cancelled by user" }));
           if (sub === "retry" && req.method === "POST") return json(store.updateTask(id, { status: "queued", step: null, notes: null }));
-          if (sub === "logs" && req.method === "GET") return streamTaskLogs(store, id);
+          if (sub === "logs" && req.method === "GET") return streamTaskLogs(store, id, logsDir);
         }
         return json({ error: "Not found" }, 404);
       } catch (err) {
