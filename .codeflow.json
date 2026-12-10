@@ -1,0 +1,10 @@
+{
+  "test_cmd": "bun test",
+  "review_threshold_loc": 60,
+  "risk_paths": [
+    "bin/*",
+    "runner/*",
+    "workflows/*",
+    ".github/*"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "codeflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lean standalone coding workflow plugin, cross-model diff reviewer, and Matrix VPS queue runner.",
+  "scripts": {
+    "test": "bun test"
+  }
+}
