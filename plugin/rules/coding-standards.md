@@ -28,3 +28,4 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
   3. **How it was verified & anything left unverified**
 - Do **not** write separate implementation walkthrough files.
 - Never include AI attribution trailers in commits or PRs.
+- For unattended background runs on the VPS runner, enqueue tasks via `cf add` / `cf plan` (or `POST /api/tasks` / `POST /api/plan` on `CODEFLOW_API_URL`, default `http://100.111.237.75:8780`); check progress with `cf status`.
