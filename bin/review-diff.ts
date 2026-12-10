@@ -23,40 +23,35 @@ export function globMatch(path: string, pattern: string): boolean {
   return new RegExp(re).test(path.toLowerCase());
 }
 
-export function expandRenamePaths(rawPath: string): string[] {
-  const brace = rawPath.match(/^(.*)\{([^{}]*)\s+=>\s+([^{}]*)\}(.*)$/);
-  if (brace) return [`${brace[1]}${brace[2]}${brace[4]}`, `${brace[1]}${brace[3]}${brace[4]}`].map((s) => s.replace(/\/+/g, "/").replace(/^\//, ""));
-  if (rawPath.includes(" => ")) return rawPath.split(" => ").map((s) => s.trim());
-  return [rawPath];
-}
-
-export function matchesRiskPath(path: string, extraPatterns: string[] = []): boolean {
+export function matchesRiskPath(paths: string | string[], extraPatterns: string[] = []): boolean {
+  const list = Array.isArray(paths) ? paths : [paths];
   const patterns = [...DEFAULT_RISK_PATHS, ...extraPatterns];
-  return expandRenamePaths(path).some((p) => patterns.some((pat) => globMatch(p, pat)));
+  return list.some((p) => patterns.some((pat) => globMatch(p, pat)));
 }
 
 export interface DiffStats {
-  nonTestLines: number;
-  testLines: number;
-  changedFiles: string[];
-  riskyFiles: string[];
-  hasUiFiles: boolean;
-  reviewRequired: boolean;
-  reason: string;
+  nonTestLines: number; testLines: number; changedFiles: string[];
+  riskyFiles: string[]; hasUiFiles: boolean; reviewRequired: boolean; reason: string;
 }
 
-export function analyzeNumstat(numstat: string, extraRiskPaths: string[] = [], threshold = 60): DiffStats {
+/** Parses `git diff --numstat -z -M` (NUL-delimited; handles renames & non-ASCII paths safely). */
+export function analyzeNumstatZ(numstatZ: string, extraRiskPaths: string[] = [], threshold = 60): DiffStats {
   let nonTestLines = 0, testLines = 0;
   const changedFiles: string[] = [], riskyFiles: string[] = [];
-  for (const rawLine of numstat.split("\n")) {
-    const parts = rawLine.trim().split("\t");
-    if (parts.length < 3) continue;
-    const delta = (Number.parseInt(parts[0], 10) || 0) + (Number.parseInt(parts[1], 10) || 0);
-    const filePath = parts[parts.length - 1];
-    changedFiles.push(filePath);
-    if (expandRenamePaths(filePath).every(isTestFile)) testLines += delta;
+  const tokens = numstatZ.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const rec = tokens[i];
+    if (!rec) continue;
+    const [addRaw, delRaw, pathPart] = rec.split("\t");
+    if (delRaw === undefined) continue;
+    const delta = (Number.parseInt(addRaw, 10) || 0) + (Number.parseInt(delRaw, 10) || 0);
+    const paths = pathPart === "" ? [tokens[++i] ?? "", tokens[++i] ?? ""].filter(Boolean) : [pathPart];
+    if (paths.length === 0) continue;
+    const display = paths.length > 1 ? `${paths[0]} => ${paths[1]}` : paths[0];
+    changedFiles.push(display);
+    if (paths.every(isTestFile)) testLines += delta;
     else nonTestLines += delta;
-    if (matchesRiskPath(filePath, extraRiskPaths)) riskyFiles.push(filePath);
+    if (matchesRiskPath(paths, extraRiskPaths)) riskyFiles.push(display);
   }
   const hasUiFiles = changedFiles.some((f) => !isTestFile(f) && UI_PATH_RE.test(f));
   if (changedFiles.length === 0) return { nonTestLines, testLines, changedFiles, riskyFiles, hasUiFiles, reviewRequired: false, reason: "empty-diff" };
@@ -66,8 +61,35 @@ export function analyzeNumstat(numstat: string, extraRiskPaths: string[] = [], t
 }
 
 export function parseVerdict(text: string): "PASS" | "FAIL" | "UNKNOWN" {
-  const matches = [...text.matchAll(/^\s*VERDICT:\s*(PASS|FAIL)\s*$/gim)];
-  return matches.length ? (matches[matches.length - 1][1].toUpperCase() as "PASS" | "FAIL") : "UNKNOWN";
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return "UNKNOWN";
+  const m = lines[lines.length - 1].match(/^VERDICT:\s*(PASS|FAIL)$/i);
+  if (!m) return "UNKNOWN";
+  const verdict = m[1].toUpperCase() as "PASS" | "FAIL";
+  const hasCritical = lines.slice(0, -1).some((l) => /^(?:[-*]|\d+\.)?\s*\*{0,2}\[CRITICAL\]\*{0,2}/i.test(l));
+  if (verdict === "PASS" && hasCritical) return "UNKNOWN";
+  return verdict;
+}
+
+export function resolveReviewer(explicit?: string, env: Record<string, string | undefined> = process.env): "codex" | "claude" {
+  if (explicit) {
+    if (explicit === "codex" || explicit === "claude") return explicit;
+    throw new Error(`Invalid --reviewer '${explicit}' (expected 'codex' or 'claude').`);
+  }
+  const builder = env.CODEFLOW_BUILDER?.toLowerCase();
+  if (builder === "claude") return "codex";
+  if (builder === "codex") return "claude";
+  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return "codex";
+  if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_CI) return "claude";
+  throw new Error("Cannot infer opposite reviewer model. Pass --reviewer codex|claude or set CODEFLOW_BUILDER=claude|codex.");
+}
+
+export function parsePositiveNumber(raw: unknown, name: string, allowZero = false): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || (allowZero ? n < 0 : n <= 0)) {
+    throw new Error(`Invalid ${name}: '${String(raw)}' (must be a finite number ${allowZero ? ">= 0" : "> 0"}).`);
+  }
+  return n;
 }
 
 export function buildReviewPrompt(opts: { base: string; stats: DiffStats; diff: string; specText?: string; designDocText?: string }): string {
@@ -110,13 +132,11 @@ function resolveBase(repoRoot: string, explicit?: string): string {
 function loadRepoConfig(repoRoot: string): { threshold?: number; riskPaths?: string[] } {
   const cfgPath = join(repoRoot, ".codeflow.json");
   if (!existsSync(cfgPath)) return {};
-  try {
-    const c = JSON.parse(readFileSync(cfgPath, "utf8"));
-    return {
-      threshold: typeof c.review_threshold_loc === "number" ? c.review_threshold_loc : undefined,
-      riskPaths: Array.isArray(c.risk_paths) ? c.risk_paths.map(String) : undefined,
-    };
-  } catch { return {}; }
+  const c = JSON.parse(readFileSync(cfgPath, "utf8"));
+  return {
+    threshold: c.review_threshold_loc !== undefined ? parsePositiveNumber(c.review_threshold_loc, "review_threshold_loc", true) : undefined,
+    riskPaths: Array.isArray(c.risk_paths) ? c.risk_paths.map(String) : undefined,
+  };
 }
 
 function parseArgs(argv: string[]) {
@@ -137,16 +157,33 @@ async function runReviewer(opts: { reviewer: "codex" | "claude"; model: string; 
     ? ["codex", "exec", "-s", "read-only", "--ephemeral", "--ignore-user-config", "-C", opts.repoRoot, "-c", `model="${opts.model}"`, "-c", `model_reasoning_effort="${opts.effort}"`, "-o", outFile, "-"]
     : ["claude", "-p", "--model", opts.model, "--effort", opts.effort, "--permission-mode", "plan"];
   const proc = Bun.spawn(cmd, { cwd: opts.repoRoot, stdin: new TextEncoder().encode(opts.prompt), stdout: "pipe", stderr: "pipe" });
-  const timer = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} }, opts.timeoutSec * 1000);
-  const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  clearTimeout(timer);
-  let output = stdout.trim();
-  if (opts.reviewer === "codex" && existsSync(outFile)) {
+
+  let timedOut = false;
+  const timeoutPromise = new Promise<{ code: number; output: string; stderr: string }>((resolveTimeout) => {
+    const t = setTimeout(() => {
+      timedOut = true;
+      try { proc.kill("SIGTERM"); } catch {}
+      const k = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch {}
+        resolveTimeout({ code: 124, output: "", stderr: `Timed out after ${opts.timeoutSec}s` });
+      }, 5000);
+      proc.exited.then(() => { clearTimeout(k); resolveTimeout({ code: 124, output: "", stderr: `Timed out after ${opts.timeoutSec}s` }); });
+    }, opts.timeoutSec * 1000);
+    proc.exited.then(() => clearTimeout(t));
+  });
+
+  const runPromise = Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+    .then(([code, stdout, stderr]) => ({ code, output: stdout.trim(), stderr: stderr.trim() }));
+
+  const res = await Promise.race([runPromise, timeoutPromise]);
+  if (!timedOut && opts.reviewer === "codex" && existsSync(outFile)) {
     const fileText = readFileSync(outFile, "utf8").trim();
     try { unlinkSync(outFile); } catch {}
-    if (fileText) output = fileText;
+    if (fileText) res.output = fileText;
+  } else if (existsSync(outFile)) {
+    try { unlinkSync(outFile); } catch {}
   }
-  return { code, output, stderr: stderr.trim() };
+  return res;
 }
 
 async function main() {
@@ -160,18 +197,19 @@ async function main() {
   if (rootRes.code !== 0) { console.error(`ERROR: Not inside a git repository: ${cwd}`); process.exit(2); }
   const repoRoot = rootRes.stdout.trim();
   const cfg = loadRepoConfig(repoRoot);
-  const threshold = args.threshold ? Number(args.threshold) : (cfg.threshold ?? 60);
-  const maxKb = args["max-kb"] ? Number(args["max-kb"]) : 200;
+  const threshold = args.threshold !== undefined ? parsePositiveNumber(args.threshold, "--threshold", true) : (cfg.threshold ?? 60);
+  const maxKb = args["max-kb"] !== undefined ? parsePositiveNumber(args["max-kb"], "--max-kb") : 200;
+  const timeoutSec = parsePositiveNumber(process.env.CODEFLOW_REVIEW_TIMEOUT_SEC ?? 900, "CODEFLOW_REVIEW_TIMEOUT_SEC");
   const base = args.uncommitted ? "HEAD" : resolveBase(repoRoot, args.base ? String(args.base) : undefined);
   const diffRange = args.uncommitted ? ["HEAD"] : [`${base}...HEAD`];
   if (args.uncommitted) {
     const untracked = runSync(["git", "ls-files", "--others", "--exclude-standard"], repoRoot).stdout.trim();
-    if (untracked) console.error(`NOTE: Untracked files excluded from --uncommitted diff (stage or commit to include): ${untracked.split("\n").slice(0, 5).join(", ")}`);
+    if (untracked) console.error(`NOTE: Untracked files excluded from --uncommitted diff: ${untracked.split("\n").slice(0, 5).join(", ")}`);
   }
 
-  const numstatRes = runSync(["git", "diff", "--numstat", "-M", ...diffRange, "--", ".", ...EXCLUDED_DIFF_GLOBS], repoRoot);
+  const numstatRes = runSync(["git", "diff", "--numstat", "-z", "-M", ...diffRange, "--", ".", ...EXCLUDED_DIFF_GLOBS], repoRoot);
   if (numstatRes.code !== 0) { console.error(numstatRes.stderr || "git diff --numstat failed"); process.exit(2); }
-  const stats = analyzeNumstat(numstatRes.stdout, cfg.riskPaths ?? [], threshold);
+  const stats = analyzeNumstatZ(numstatRes.stdout, cfg.riskPaths ?? [], threshold);
 
   if (args["check-only"] || (!stats.reviewRequired && !args.force)) {
     const payload = { status: stats.reviewRequired ? "REQUIRED" : "SKIPPED", base, ...stats };
@@ -192,10 +230,10 @@ async function main() {
   }
   if (args["dry-run"]) { console.log(prompt); process.exit(0); }
 
-  const reviewer = (args.reviewer ? String(args.reviewer) : (process.env.CODEFLOW_BUILDER === "codex" ? "claude" : "codex")) as "codex" | "claude";
+  const reviewer = resolveReviewer(args.reviewer ? String(args.reviewer) : undefined);
   const model = String(args.model || process.env.CODEFLOW_REVIEW_MODEL || (reviewer === "codex" ? "gpt-6-astra" : "opus"));
   const effort = String(args.effort || process.env.CODEFLOW_REVIEW_EFFORT || "high");
-  const res = await runReviewer({ reviewer, model, effort, repoRoot, prompt, timeoutSec: Number(process.env.CODEFLOW_REVIEW_TIMEOUT_SEC || 900) });
+  const res = await runReviewer({ reviewer, model, effort, repoRoot, prompt, timeoutSec });
   if (res.code !== 0 || !res.output) { console.error(`ERROR: ${reviewer} exited ${res.code}: ${res.stderr.slice(0, 400)}`); process.exit(2); }
 
   const verdict = parseVerdict(res.output);

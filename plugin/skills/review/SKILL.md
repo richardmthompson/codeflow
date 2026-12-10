@@ -12,10 +12,15 @@ Self-review in the same context/model family systematically misses bugs. This sk
 
 ## Steps
 
-1. **Run the standalone reviewer:**
-   ```bash
-   review-diff --base origin/main
-   ```
+1. **Run the standalone reviewer with the OPPOSITE model family explicitly named:**
+   - If you are **Claude** (or another non-OpenAI model):
+     ```bash
+     review-diff --base origin/main --reviewer codex
+     ```
+   - If you are **Codex** (OpenAI):
+     ```bash
+     review-diff --base origin/main --reviewer claude
+     ```
    - Pass `--spec <path>` if a brief/spec exists for this change.
    - Pass `--uncommitted` to review working-tree changes before committing.
    - Pass `--force` to review even when below the 60 non-test LOC threshold.
