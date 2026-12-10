@@ -174,10 +174,13 @@ describe("Worker deterministic lifecycle", () => {
       const comp = store.createTask({ repo: originRepo, title: "Ops Component", parent_id: epic.id, prompt: "Export from math.ts" });
       const leaf = store.createTask({ repo: originRepo, title: "Add mul", parent_id: comp.id, prompt: "AC: mul(2,3) === 6" });
       expect(getAncestors(store, leaf).map((a) => a.title)).toEqual(["Math Epic", "Ops Component"]);
-      const bigSpec = buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }]);
+      const bigSpec = buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }, comp], 15_500);
+      expect(bigSpec).toContain("Export from math.ts");
       expect(bigSpec).toContain("AC: mul(2,3) === 6");
       expect(bigSpec).toContain("...[truncated]");
       expect(bigSpec.length).toBeLessThanOrEqual(16_000);
+      // Uncapped builder spec preserves >16KB content without truncating
+      expect(buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }]).length).toBeGreaterThan(20_000);
 
       const fakeReview = join(dir, "fake-review.ts");
       const capturedSpec = join(dir, "captured-spec.txt");
@@ -237,7 +240,8 @@ describe("CLI helpers & repo invariants", () => {
     const dir = mkdtempSync(join(tmpdir(), "cf-plan-"));
     try {
       writeFileSync(join(dir, "brief.md"), "Epic brief from file");
-      // Unknown ref and cyclic plan must BOTH roll back completely (0 tasks left)
+      // Unknown ref, malformed slices, and cyclic plan must ALL fail & roll back cleanly
+      expect(() => resolvePlanFiles({ title: "Bad", slices: { title: "NotArr" } as never }, dir, "o/r")).toThrow(/array/);
       expect(() => importPlan(store, resolvePlanFiles({ title: "Bad", slices: [{ key: "a", title: "A", after: ["missing"] }] }, dir, "o/r"))).toThrow(/Unknown 'after'/);
       expect(() => importPlan(store, resolvePlanFiles({ title: "Cyclic", slices: [{ key: "a", title: "A", after: ["b"] }, { key: "b", title: "B", after: ["a"] }] }, dir, "o/r"))).toThrow(/cycle/i);
       expect(store.getTree().length).toBe(0);

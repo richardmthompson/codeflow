@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { flattenTree, SqliteTaskStore, type Task, type TaskStore } from "./store.ts";
@@ -53,14 +53,16 @@ export function getAncestors(store: TaskStore, task: Task): Task[] {
   return chain;
 }
 
-export function buildSpecText(task: Task, ancestors: Task[] = [], maxChars = 15_500): string {
+export function buildSpecText(task: Task, ancestors: Task[] = [], maxChars?: number): string {
   const fmt = (h: string, b: string) => `${h}${b.trim() ? `\n\n${b.trim()}` : ""}`;
+  const leaf = fmt(`## Task: ${task.title}`, task.prompt);
+  if (maxChars === undefined) return [...ancestors.map((a) => fmt(`## Ancestor Brief: ${a.title}`, a.prompt)), leaf].join("\n\n");
   const clamp = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.max(0, n - 15))}\n...[truncated]`);
-  const leaf = clamp(fmt(`## Task: ${task.title}`, task.prompt), maxChars);
-  let rem = Math.max(0, maxChars - leaf.length - 4);
-  const out: string[] = [];
-  for (const a of ancestors) { if (rem < 40) break; const p = clamp(fmt(`## Ancestor Brief: ${a.title}`, a.prompt), rem); out.push(p); rem -= p.length + 2; }
-  return [...out, leaf].join("\n\n");
+  const leafPart = clamp(leaf, maxChars);
+  const rem = Math.max(0, maxChars - leafPart.length - 4);
+  const share = ancestors.length ? Math.floor(rem / ancestors.length) - 2 : 0;
+  const ancParts = share >= 40 ? ancestors.map((a) => clamp(fmt(`## Ancestor Brief: ${a.title}`, a.prompt), share)) : [];
+  return [...ancParts, leafPart].join("\n\n");
 }
 
 export function buildAgentPrompt(task: Task, ancestors: Task[] = []): string {
@@ -212,7 +214,7 @@ export async function runTask(
   // 2. Build turn
   if (!setStep("build")) return current();
   const ancestors = getAncestors(store, task);
-  const specText = buildSpecText(task, ancestors);
+  const reviewSpecText = buildSpecText(task, ancestors, 15_500);
   logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort})...`);
   const buildRes = await runAgent(buildAgentPrompt(task, ancestors));
   if (buildRes.cancelled) return current();
@@ -266,8 +268,8 @@ export async function runTask(
     if (check.status === "SKIPPED") { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
     else {
       if (!setStep("review", "reviewing")) return current();
-      const specFile = join(tmpdir(), `codeflow-spec-${task.id}-${Date.now()}.md`);
-      writeFileSync(specFile, specText);
+      const specDir = mkdtempSync(join(tmpdir(), "cf-spec-")), specFile = join(specDir, "spec.md");
+      writeFileSync(specFile, reviewSpecText, { mode: 0o600, flag: "wx" });
       const runReview = () => runLogged({
         cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--cwd", worktree],
         cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
@@ -291,7 +293,7 @@ export async function runTask(
           if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
           else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
         } else { reviewStatus = `ERROR (${reviewer} exit ${rev.code})`; reviewSummary = rev.stderr.slice(-600); reviewBlocked = true; }
-      } finally { try { unlinkSync(specFile); } catch {} }
+      } finally { rmSync(specDir, { recursive: true, force: true }); }
     }
   }
 

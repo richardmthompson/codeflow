@@ -28,7 +28,9 @@ export function importPlan(store: TaskStore, plan: PlanNode, fallbackRepo = ""):
   if (!repo) throw new Error("Plan requires 'repo'");
   const keys = new Set<string>();
   const validate = (s: PlanNode) => {
-    if (!s?.title?.trim()) throw new Error("Every plan node requires a non-empty 'title'");
+    if (!s || typeof s !== "object" || Array.isArray(s) || !s.title?.trim()) throw new Error("Every plan node requires a non-empty 'title'");
+    if (s.slices !== undefined && !Array.isArray(s.slices)) throw new Error("'slices' must be an array");
+    if (s.after !== undefined && (!Array.isArray(s.after) || s.after.some((x) => typeof x !== "string"))) throw new Error("'after' must be an array of strings");
     if (s.key) { if (keys.has(s.key)) throw new Error(`Duplicate slice key: ${s.key}`); keys.add(s.key); }
     for (const c of s.slices ?? []) validate(c);
   };

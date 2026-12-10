@@ -56,14 +56,17 @@ export interface PlanInput extends PlanNode { brief?: string; brief_file?: strin
 /** Resolves brief/brief_file locally on the client before atomic submission to POST /api/plan. */
 export function resolvePlanFiles(plan: PlanInput, baseDir: string, fallbackRepo = ""): PlanNode {
   const walk = (s: PlanInput, isRoot: boolean): PlanNode => {
+    if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error("Invalid plan node");
+    if (s.slices !== undefined && !Array.isArray(s.slices)) throw new Error("'slices' must be an array");
+    if (s.after !== undefined && (!Array.isArray(s.after) || s.after.some((x) => typeof x !== "string"))) throw new Error("'after' must be an array of strings");
     const prompt = s.brief_file ? readFileSync(resolve(baseDir, s.brief_file), "utf8") : (s.brief ?? s.prompt ?? "");
     return {
       ...(isRoot ? { repo: (s.repo || fallbackRepo || "").trim() } : {}),
       ...(s.key ? { key: s.key } : {}),
       title: s.title, prompt,
       ...(s.priority !== undefined ? { priority: s.priority } : {}),
-      ...(s.after?.length ? { after: s.after } : {}),
-      ...(s.slices?.length ? { slices: s.slices.map((c) => walk(c, false)) } : {}),
+      ...(s.after ? { after: s.after } : {}),
+      ...(s.slices ? { slices: s.slices.map((c) => walk(c, false)) } : {}),
     };
   };
   return walk(plan, true);
