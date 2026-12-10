@@ -1,0 +1,220 @@
+#!/usr/bin/env bun
+import { existsSync, openSync, readSync, closeSync, statSync } from "node:fs";
+import { flattenTree, SqliteTaskStore, type Task, type TaskStore } from "./store.ts";
+
+export interface QueueView {
+  needs_you: Task[];
+  working: Task[];
+  ready: Task[];
+  blocked: Task[];
+  done: Task[];
+  repos: string[];
+}
+
+export function buildQueueView(store: TaskStore): QueueView {
+  const all = flattenTree(store.getTree());
+  const ready = store.listReady();
+  const readyIds = new Set(ready.map((t) => t.id));
+  const needs_you: Task[] = [], working: Task[] = [], blocked: Task[] = [], done: Task[] = [];
+  const repoSet = new Set<string>(["richardmthompson/codeflow", "richardmthompson/salesbot"]);
+  for (const t of all) {
+    repoSet.add(t.repo);
+    if (t.status === "pr_open" || t.status === "blocked" || t.status === "failed") needs_you.push(t);
+    else if (t.status === "running" || t.status === "reviewing") working.push(t);
+    else if (t.status === "queued" && !readyIds.has(t.id)) blocked.push(t);
+    else if (t.status === "done") done.push(t);
+  }
+  done.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  return { needs_you, working, ready, blocked, done: done.slice(0, 30), repos: [...repoSet].sort() };
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+}
+
+function readTail(path: string | null, maxBytes = 32_768): string {
+  if (!path || !existsSync(path)) return "";
+  const size = statSync(path).size;
+  const start = Math.max(0, size - maxBytes);
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    return buf.toString("utf8");
+  } finally { closeSync(fd); }
+}
+
+function streamTaskLogs(store: TaskStore, id: string): Response {
+  const find = () => flattenTree(store.getTree()).find((t) => t.id === id);
+  if (!find()) return json({ error: "Task not found" }, 404);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let offset = 0;
+  const enc = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      const send = (ev: string, data: unknown) => ctrl.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
+      const poll = () => {
+        const task = find();
+        if (!task) { clearInterval(timer); ctrl.close(); return; }
+        if (task.log_path && existsSync(task.log_path)) {
+          const size = statSync(task.log_path).size;
+          if (size < offset) offset = 0;
+          if (size > offset) {
+            const fd = openSync(task.log_path, "r");
+            try {
+              const buf = Buffer.alloc(size - offset);
+              readSync(fd, buf, 0, buf.length, offset);
+              offset = size;
+              send("log", buf.toString("utf8"));
+            } finally { closeSync(fd); }
+          }
+        }
+        send("status", { status: task.status, step: task.step, pr_url: task.pr_url, notes: task.notes });
+      };
+      poll();
+      timer = setInterval(() => { try { poll(); } catch { clearInterval(timer); } }, 750);
+    },
+    cancel() { if (timer) clearInterval(timer); },
+  });
+  return new Response(stream, {
+    headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" },
+  });
+}
+
+const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>codeflow — Queue</title><style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--tx)}
+header{display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid var(--bd);background:var(--card)}
+main{max-width:1160px;margin:0 auto;padding:16px 20px;display:grid;grid-template-columns:1fr 340px;gap:16px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+h1{font-size:16px;margin:0}h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:16px 0 8px}
+.sec-needs h2{color:var(--warn)}.sec-work h2{color:var(--acc)}.sec-done h2{color:var(--ok)}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.meta{font-size:12px;color:var(--mut)}.badge{font-size:11px;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--bd)}
+.b-pr_open{color:var(--warn);border-color:var(--warn)}.b-failed,.b-blocked{color:var(--err);border-color:var(--err)}
+.b-running,.b-reviewing{color:var(--acc);border-color:var(--acc)}.b-done{color:var(--ok);border-color:var(--ok)}
+button,input,textarea,select{font:inherit;color:var(--tx);background:#0d1117;border:1px solid var(--bd);border-radius:6px;padding:6px 8px}
+button{cursor:pointer;background:#21262d;font-size:12px}button:hover{border-color:var(--acc)}
+button.pri{background:#1f6feb;border-color:#388bfd}a{color:var(--acc);text-decoration:none}
+form{display:flex;flex-direction:column;gap:8px}textarea{min-height:80px;resize:vertical}
+#logbox{background:#010409;border:1px solid var(--bd);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;max-height:360px;overflow:auto;white-space:pre-wrap;display:none}
+.tree-node{margin-left:16px;border-left:1px solid var(--bd);padding-left:10px}
+</style></head><body>
+<header><h1>codeflow <span class="meta" id="hdr"></span></h1>
+<div class="row"><button onclick="toggleView()" id="vbtn">Tree View</button><button onclick="refresh()">Refresh</button></div></header>
+<main><section>
+  <pre id="logbox"></pre>
+  <div id="queue"></div>
+  <div id="tree" style="display:none"></div>
+</section><aside class="card" style="align-self:start">
+  <h2 style="margin-top:0">Enqueue Task</h2>
+  <form id="addForm">
+    <input name="repo" list="repos" placeholder="owner/repo" required><datalist id="repos"></datalist>
+    <input name="title" placeholder="Short task title" required>
+    <textarea name="prompt" placeholder="Brief / acceptance criteria (optional)"></textarea>
+    <div class="row"><input name="parent_id" placeholder="Parent ID" style="flex:1"><input name="blocked_by" placeholder="Blocked by ID" style="flex:1"></div>
+    <button type="submit" class="pri">Enqueue</button>
+  </form>
+</aside></main><script>
+let mode="queue",es=null,activeLogId=null;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl=u=>typeof u==="string"&&u.startsWith("https://")?u:"";
+const api=(p,o)=>fetch(p,{headers:{"content-type":"application/json"},...o}).then(async r=>{const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d});
+const dur=ms=>ms?Math.round(ms/1000)+"s":"";
+function card(t,sec){
+  const pr=safeUrl(t.pr_url),btns=[];
+  if(pr)btns.push('<a class="badge b-pr_open" target="_blank" href="'+esc(pr)+'">Open PR ↗</a>');
+  btns.push('<button onclick="watchLog(\\''+esc(t.id)+'\\')">Log</button>');
+  if(sec==="ready"){
+    btns.push('<button onclick="reorder(\\''+esc(t.id)+'\\','+(t.priority-10)+')">↑</button>');
+    btns.push('<button onclick="reorder(\\''+esc(t.id)+'\\','+(t.priority+10)+')">↓</button>');
+  }
+  if(["running","reviewing","queued"].includes(t.status))btns.push('<button onclick="act(\\''+esc(t.id)+'\\',\\'cancel\\')">Cancel</button>');
+  if(["failed","blocked"].includes(t.status))btns.push('<button onclick="act(\\''+esc(t.id)+'\\',\\'retry\\')">Retry</button>');
+  const deps=t.blocked_by?.length?" · waits on "+t.blocked_by.join(", "):"";
+  const step=t.step?" · step:"+t.step:"";
+  return '<div class="card"><div class="row"><div><strong>'+esc(t.title)+'</strong> <span class="badge b-'+esc(t.status)+'">'+esc(t.status)+'</span>'
+    +'</div><div class="row">'+btns.join("")+'</div></div>'
+    +'<div class="meta">'+esc(t.id)+' · '+esc(t.repo)+esc(step)+esc(deps)+(t.duration_ms?" · "+dur(t.duration_ms):"")
+    +(t.notes?" · "+esc(t.notes):"")+'</div></div>';
+}
+function renderTree(nodes){
+  return nodes.map(n=>'<div class="tree-node">'+card(n,"tree")+(n.children?.length?renderTree(n.children):"")+'</div>').join("");
+}
+async function refresh(){
+  const q=await api("/api/queue");
+  document.getElementById("hdr").textContent=q.needs_you.length+" needs you · "+q.working.length+" working · "+q.ready.length+" ready";
+  const dl=document.getElementById("repos");
+  if(!dl.children.length){dl.innerHTML=q.repos.map(r=>'<option value="'+esc(r)+'">').join("");if(!document.querySelector('[name=repo]').value)document.querySelector('[name=repo]').value=q.repos[0]||"";}
+  const secs=[["NEEDS YOU","sec-needs",q.needs_you,"needs"],["WORKING","sec-work",q.working,"work"],["READY","sec-ready",q.ready,"ready"],["BLOCKED","sec-blk",q.blocked,"blk"],["DONE","sec-done",q.done,"done"]];
+  document.getElementById("queue").innerHTML=secs.map(([lbl,cls,arr,k])=>'<div class="'+cls+'"><h2>'+lbl+' ('+arr.length+')</h2>'+(arr.length?arr.map(t=>card(t,k)).join(""):'<div class="meta">None</div>')+'</div>').join("");
+  if(mode==="tree"){const tr=await api("/api/tree");document.getElementById("tree").innerHTML=tr.length?renderTree(tr):'<div class="meta">Empty</div>';}
+}
+function toggleView(){mode=mode==="queue"?"tree":"queue";document.getElementById("queue").style.display=mode==="queue"?"":"none";document.getElementById("tree").style.display=mode==="tree"?"":"none";document.getElementById("vbtn").textContent=mode==="queue"?"Tree View":"Queue View";refresh();}
+async function act(id,a){await api("/api/tasks/"+id+"/"+a,{method:"POST"});refresh();}
+async function reorder(id,p){await api("/api/tasks/"+id,{method:"PATCH",body:JSON.stringify({priority:p})});refresh();}
+function watchLog(id){
+  if(es)es.close();activeLogId=id;const lb=document.getElementById("logbox");lb.style.display="block";lb.textContent="=== Streaming "+id+" ===\\n";
+  es=new EventSource("/api/tasks/"+id+"/logs");
+  es.addEventListener("log",e=>{lb.textContent+=JSON.parse(e.data);lb.scrollTop=lb.scrollHeight;});
+  es.addEventListener("status",e=>{const s=JSON.parse(e.data);if(["done","failed","pr_open","blocked"].includes(s.status)&&es){es.close();refresh();}});
+}
+document.getElementById("addForm").onsubmit=async e=>{
+  e.preventDefault();const f=new FormData(e.target);
+  const body={repo:f.get("repo"),title:f.get("title"),prompt:f.get("prompt")||""};
+  if(f.get("parent_id"))body.parent_id=f.get("parent_id").trim();
+  if(f.get("blocked_by"))body.blocked_by=f.get("blocked_by").split(",").map(s=>s.trim()).filter(Boolean);
+  await api("/api/tasks",{method:"POST",body:JSON.stringify(body)});e.target.reset();refresh();
+};
+refresh();setInterval(refresh,3000);
+</script></body></html>`;
+
+export function createUiServer(store: TaskStore, opts?: { host?: string; port?: number }) {
+  const hostname = opts?.host ?? process.env.CODEFLOW_HOST ?? "100.111.237.75";
+  const port = opts?.port ?? (Number(process.env.CODEFLOW_PORT) || 8780);
+  return Bun.serve({
+    hostname,
+    port,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const { pathname } = url;
+      try {
+        if (req.method === "GET" && pathname === "/") return new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+        if (req.method === "GET" && pathname === "/api/health") return json({ ok: true, count: flattenTree(store.getTree()).length });
+        if (req.method === "GET" && pathname === "/api/queue") return json(buildQueueView(store));
+        if (req.method === "GET" && pathname === "/api/tree") return json(store.getTree(url.searchParams.get("root") || undefined));
+        if (req.method === "GET" && pathname === "/api/ready") return json(store.listReady());
+        if (req.method === "POST" && pathname === "/api/tasks") return json(store.createTask(await req.json()), 201);
+
+        const m = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(dep|cancel|retry|logs))?$/);
+        if (m) {
+          const [, id, sub] = m;
+          if (!sub && req.method === "GET") {
+            const task = flattenTree(store.getTree()).find((t) => t.id === id);
+            return task ? json({ ...task, log_tail: readTail(task.log_path) }) : json({ error: "Not found" }, 404);
+          }
+          if (!sub && req.method === "PATCH") return json(store.updateTask(id, await req.json()));
+          if (sub === "dep" && req.method === "POST") {
+            const { blocked_by } = (await req.json()) as { blocked_by: string };
+            store.addDep(id, blocked_by);
+            return json({ ok: true });
+          }
+          if (sub === "cancel" && req.method === "POST") return json(store.updateTask(id, { status: "blocked", step: null, notes: "Cancelled by user" }));
+          if (sub === "retry" && req.method === "POST") return json(store.updateTask(id, { status: "queued", step: null, notes: null }));
+          if (sub === "logs" && req.method === "GET") return streamTaskLogs(store, id);
+        }
+        return json({ error: "Not found" }, 404);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    },
+  });
+}
+
+if (import.meta.main) {
+  const store = new SqliteTaskStore();
+  const srv = createUiServer(store);
+  console.log(`codeflow UI listening on http://${srv.hostname}:${srv.port}`);
+}
