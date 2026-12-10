@@ -11,8 +11,9 @@ mkdir -p "$BIN_DIR" \
   "${HOME}/.codex/skills"
 
 # 1. CLI binaries
-chmod +x "${REPO_ROOT}/bin/review-diff.ts"
+chmod +x "${REPO_ROOT}/bin/review-diff.ts" "${REPO_ROOT}/runner/cli.ts"
 ln -sfn "${REPO_ROOT}/bin/review-diff.ts" "${BIN_DIR}/review-diff"
+ln -sfn "${REPO_ROOT}/runner/cli.ts" "${BIN_DIR}/cf"
 
 # 2. User-scope skills (Claude Code, Codex, shared .agents)
 for skill in grill review verify; do
@@ -26,7 +27,7 @@ done
 ln -sfn "${REPO_ROOT}/plugin/rules/coding-standards.md" "${HOME}/.claude/rules/codeflow-standards.md"
 
 echo "codeflow installed at user scope:"
-echo "  CLI:    ${BIN_DIR}/review-diff -> ${REPO_ROOT}/bin/review-diff.ts"
+echo "  CLI:    ${BIN_DIR}/review-diff, ${BIN_DIR}/cf"
 echo "  Skills: grill, review, verify -> ~/.{agents,claude,codex}/skills/"
 echo "  Rule:   ~/.claude/rules/codeflow-standards.md"
 if ! command -v review-diff >/dev/null 2>&1; then
