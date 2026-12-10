@@ -44,7 +44,7 @@ jobs:
           echo "Running: $CMD"
           bash -euo pipefail -c "$CMD"
       - name: Risk-flag PR diff
-        if: github.event_name == 'pull_request'
+        if: always() && github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_REF: ${{ github.base_ref }}
