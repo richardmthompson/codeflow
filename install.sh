@@ -4,6 +4,30 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 
+remove_link() {
+  local target="$1"
+  if [ -L "$target" ]; then
+    local dest
+    dest="$(readlink "$target")"
+    case "$dest" in
+      "${REPO_ROOT}/"*) rm -f "$target" ;;
+    esac
+  fi
+}
+
+if [ "${1:-}" = "--uninstall" ]; then
+  remove_link "${BIN_DIR}/review-diff"
+  remove_link "${BIN_DIR}/cf"
+  remove_link "${HOME}/.claude/rules/codeflow-standards.md"
+  for skill in grill review verify; do
+    remove_link "${HOME}/.agents/skills/${skill}"
+    remove_link "${HOME}/.claude/skills/${skill}"
+    remove_link "${HOME}/.codex/skills/${skill}"
+  done
+  echo "codeflow uninstalled from user scope."
+  exit 0
+fi
+
 mkdir -p "$BIN_DIR" \
   "${HOME}/.agents/skills" \
   "${HOME}/.claude/skills" \

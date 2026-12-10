@@ -30,7 +30,8 @@ Requires [Bun](https://bun.sh), `git`, `gh`, and `claude` / `codex` CLIs.
 ```bash
 git clone https://github.com/richardmthompson/codeflow.git
 cd codeflow
-./install.sh
+./install.sh            # Install symlinks at user scope
+./install.sh --uninstall # Remove only symlinks owned by this repo
 ```
 
 `install.sh` links:
