@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { flattenTree, SqliteTaskStore, type Task, type TaskStore } from "./store.ts";
 
@@ -15,16 +15,12 @@ export interface WorkerConfig {
 export function loadWorkerConfig(env: Record<string, string | undefined> = process.env): WorkerConfig {
   const home = homedir(), builder = env.CODEFLOW_BUILDER === "codex" ? "codex" : "claude";
   return {
-    reposDir: env.CODEFLOW_REPOS_DIR || join(home, "repos"),
-    worktreesDir: env.CODEFLOW_WORKTREES_DIR || join(home, "worktrees"),
+    reposDir: env.CODEFLOW_REPOS_DIR || join(home, "repos"), worktreesDir: env.CODEFLOW_WORKTREES_DIR || join(home, "worktrees"),
     logsDir: env.CODEFLOW_LOGS_DIR || join(home, ".codeflow", "logs"),
     reviewDiffPath: env.CODEFLOW_REVIEW_DIFF || join(import.meta.dir, "../bin/review-diff.ts"),
-    builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"),
-    effort: env.CODEFLOW_EFFORT || "high",
-    pollMs: Number(env.CODEFLOW_POLL_MS) || 5000,
-    reconcileMs: Number(env.CODEFLOW_RECONCILE_MS) || 60_000,
-    taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 1_800_000,
-    maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
+    builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"), effort: env.CODEFLOW_EFFORT || "high",
+    pollMs: Number(env.CODEFLOW_POLL_MS) || 5000, reconcileMs: Number(env.CODEFLOW_RECONCILE_MS) || 60_000,
+    taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 1_800_000, maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
     telegramToken: env.CODEFLOW_TELEGRAM_TOKEN, telegramChatId: env.CODEFLOW_TELEGRAM_CHAT_ID,
   };
 }
@@ -45,28 +41,34 @@ export function resolveRepoUrl(repo: string): string {
 
 export function detectTestCmd(worktree: string): string | null {
   const cfgPath = join(worktree, ".codeflow.json");
-  if (existsSync(cfgPath)) {
-    try {
-      const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
-      if (typeof cfg.test_cmd === "string" && cfg.test_cmd.trim()) return cfg.test_cmd.trim();
-    } catch {}
-  }
-  if (existsSync(join(worktree, "package.json"))) return "bun test";
-  if (existsSync(join(worktree, "pyproject.toml"))) return "pytest";
-  return null;
+  if (existsSync(cfgPath)) { try { const c = JSON.parse(readFileSync(cfgPath, "utf8")); if (typeof c.test_cmd === "string" && c.test_cmd.trim()) return c.test_cmd.trim(); } catch {} }
+  return existsSync(join(worktree, "package.json")) ? "bun test" : existsSync(join(worktree, "pyproject.toml")) ? "pytest" : null;
 }
 
-export function buildAgentPrompt(task: Task, parent?: Task | null): string {
-  const lines = [`Task: ${task.title}`];
-  if (task.prompt.trim()) lines.push("", task.prompt.trim());
-  if (parent) { lines.push("", `Parent context: ${parent.title}`); if (parent.prompt.trim()) lines.push(parent.prompt.trim()); }
-  lines.push(
+export function getAncestors(store: TaskStore, task: Task): Task[] {
+  const all = new Map(flattenTree(store.getTree()).map((t) => [t.id, t])), chain: Task[] = [], seen = new Set<string>([task.id]);
+  for (let p = task.parent_id; p && !seen.has(p);) {
+    seen.add(p); const anc = all.get(p); if (!anc) break; chain.unshift(anc); p = anc.parent_id;
+  }
+  return chain;
+}
+
+export function buildSpecText(task: Task, ancestors: Task[] = []): string {
+  return [
+    ...ancestors.map((a) => `## Ancestor Brief: ${a.title}` + (a.prompt.trim() ? `\n\n${a.prompt.trim()}` : "")),
+    `## Task: ${task.title}` + (task.prompt.trim() ? `\n\n${task.prompt.trim()}` : ""),
+  ].join("\n\n");
+}
+
+export function buildAgentPrompt(task: Task, ancestors: Task[] = []): string {
+  return [
+    buildSpecText(task, ancestors),
     "", "Constraints:",
-    "- Implement cleanly and minimally on the current git branch; add focused tests.",
+    "- Read AGENTS.md (and STRATEGY.md / DESIGN-LANGUAGE.md if present) before editing.",
+    "- Implement cleanly and minimally on the current git branch; add focused tests covering all acceptance criteria.",
     "- Do NOT run git push or open a PR; the runner handles commit, review, push, and PR creation.",
     "- No AI attribution in code or comments.",
-  );
-  return lines.join("\n");
+  ].join("\n");
 }
 
 export function buildPrBody(opts: {
@@ -88,14 +90,9 @@ export function buildPrBody(opts: {
 
 const logLine = (p: string, m: string) => appendFileSync(p, `[${new Date().toISOString()}] ${m}\n`);
 const isCancelled = (s: TaskStore, id: string) => {
-  const all = new Map(flattenTree(s.getTree()).map((x) => [x.id, x]));
-  const leaf = all.get(id);
+  const all = new Map(flattenTree(s.getTree()).map((x) => [x.id, x])), leaf = all.get(id);
   if (!leaf || (leaf.status !== "running" && leaf.status !== "reviewing")) return true;
-  for (let p = leaf.parent_id; p;) {
-    const anc = all.get(p);
-    if (!anc || anc.status !== "queued") return true;
-    p = anc.parent_id;
-  }
+  for (let p = leaf.parent_id; p;) { const anc = all.get(p); if (!anc || anc.status !== "queued") return true; p = anc.parent_id; }
   return false;
 };
 const runQuick = (cmd: string[], cwd: string) => {
@@ -211,9 +208,10 @@ export async function runTask(
 
   // 2. Build turn
   if (!setStep("build")) return current();
-  const parent = task.parent_id ? flattenTree(store.getTree()).find((t) => t.id === task.parent_id) : null;
+  const ancestors = getAncestors(store, task);
+  const specText = buildSpecText(task, ancestors);
   logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort})...`);
-  const buildRes = await runAgent(buildAgentPrompt(task, parent));
+  const buildRes = await runAgent(buildAgentPrompt(task, ancestors));
   if (buildRes.cancelled) return current();
   if (buildRes.timedOut) return fail(`Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m`);
   if (buildRes.code !== 0) return fail(`Builder exited ${buildRes.code}`);
@@ -265,28 +263,32 @@ export async function runTask(
     if (check.status === "SKIPPED") { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
     else {
       if (!setStep("review", "reviewing")) return current();
+      const specFile = join(tmpdir(), `codeflow-spec-${task.id}-${Date.now()}.md`);
+      writeFileSync(specFile, specText);
       const runReview = () => runLogged({
-        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--cwd", worktree],
+        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--cwd", worktree],
         cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
       });
-      let rev = await runReview();
-      if (rev.cancelled) return current();
-      if (rev.code === 0) { reviewStatus = `PASS (${reviewer})`; reviewSummary = rev.stdout.slice(-1200); }
-      else if (rev.code === 1) {
-        logLine(logPath, `Cross-model review (${reviewer}) found CRITICALs — 1 fix turn + delta re-review...`);
-        const fixRes = await runAgent(`Address all [CRITICAL] findings from the review below, keeping diff minimal.\n\n${rev.stdout.slice(-6000)}`);
-        if (fixRes.cancelled) return current();
-        const retest = await runTests();
-        if (retest.cancelled) return current();
-        if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
-        const fixCmErr = commitAll(`fix: address ${reviewer} review findings`);
-        if (fixCmErr) return fail(fixCmErr);
-        rev = await runReview();
+      try {
+        let rev = await runReview();
         if (rev.cancelled) return current();
-        reviewSummary = rev.stdout.slice(-1200);
-        if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
-        else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
-      } else { reviewStatus = `ERROR (${reviewer} exit ${rev.code})`; reviewSummary = rev.stderr.slice(-600); reviewBlocked = true; }
+        if (rev.code === 0) { reviewStatus = `PASS (${reviewer})`; reviewSummary = rev.stdout.slice(-1200); }
+        else if (rev.code === 1) {
+          logLine(logPath, `Cross-model review (${reviewer}) found CRITICALs — 1 fix turn + delta re-review...`);
+          const fixRes = await runAgent(`Address all [CRITICAL] findings from the review below, keeping diff minimal.\n\n${rev.stdout.slice(-6000)}`);
+          if (fixRes.cancelled) return current();
+          const retest = await runTests();
+          if (retest.cancelled) return current();
+          if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
+          const fixCmErr = commitAll(`fix: address ${reviewer} review findings`);
+          if (fixCmErr) return fail(fixCmErr);
+          rev = await runReview();
+          if (rev.cancelled) return current();
+          reviewSummary = rev.stdout.slice(-1200);
+          if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
+          else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
+        } else { reviewStatus = `ERROR (${reviewer} exit ${rev.code})`; reviewSummary = rev.stderr.slice(-600); reviewBlocked = true; }
+      } finally { try { unlinkSync(specFile); } catch {} }
     }
   }
 
