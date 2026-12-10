@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteTaskStore } from "../runner/store.ts";
-import { buildQueueView, createUiServer, resolveSafeLogPath } from "../runner/ui.ts";
+import { buildQueueView, createUiServer, importPlan, resolveSafeLogPath } from "../runner/ui.ts";
 import { buildPrBody, buildSpecText, getAncestors, loadWorkerConfig, recoverInterrupted, runTask, sanitizeRepoDirName } from "../runner/worker.ts";
-import { applyPlan, formatStatus, formatTree, parseRepoFromRemote } from "../runner/cli.ts";
+import { formatStatus, formatTree, parseRepoFromRemote, resolvePlanFiles } from "../runner/cli.ts";
 
 describe("SqliteTaskStore", () => {
   test("enforces leaf readiness, ancestor prerequisites, cycle rejection, transactional rollback, and parent reopen", () => {
@@ -169,12 +169,15 @@ describe("Worker deterministic lifecycle", () => {
       expect(result.notes).toContain("SKIPPED");
       expect(readFileSync(result.log_path!, "utf8")).toContain("PR OPEN");
 
-      // Verify 3-level ancestor brief is passed via --spec when review is REQUIRED
+      // Verify 3-level ancestor brief is passed via --spec AND leaf AC survives >16KB ancestor brief
       const epic = store.createTask({ repo: originRepo, title: "Math Epic", prompt: "Decision: pure functions only" });
       const comp = store.createTask({ repo: originRepo, title: "Ops Component", parent_id: epic.id, prompt: "Export from math.ts" });
       const leaf = store.createTask({ repo: originRepo, title: "Add mul", parent_id: comp.id, prompt: "AC: mul(2,3) === 6" });
       expect(getAncestors(store, leaf).map((a) => a.title)).toEqual(["Math Epic", "Ops Component"]);
-      expect(buildSpecText(leaf, getAncestors(store, leaf))).toContain("Decision: pure functions only");
+      const bigSpec = buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }]);
+      expect(bigSpec).toContain("AC: mul(2,3) === 6");
+      expect(bigSpec).toContain("...[truncated]");
+      expect(bigSpec.length).toBeLessThanOrEqual(16_000);
 
       const fakeReview = join(dir, "fake-review.ts");
       const capturedSpec = join(dir, "captured-spec.txt");
@@ -227,29 +230,30 @@ describe("Worker deterministic lifecycle", () => {
 });
 
 describe("CLI helpers & repo invariants", () => {
-  test("parses GitHub remotes, imports cf plan trees with deps, and formats Torch-style status and tree", async () => {
+  test("parses GitHub remotes, imports cf plan atomically with rollback on cycle, and returns fresh deps", () => {
     expect(parseRepoFromRemote("https://github.com/richardmthompson/codeflow.git")).toBe("richardmthompson/codeflow");
     expect(parseRepoFromRemote("git@github.com:richardmthompson/salesbot.git")).toBe("richardmthompson/salesbot");
     const store = new SqliteTaskStore(":memory:");
-    const ops = { create: async (i: Parameters<typeof store.createTask>[0]) => store.createTask(i), dep: async (id: string, b: string) => store.addDep(id, b) };
     const dir = mkdtempSync(join(tmpdir(), "cf-plan-"));
     try {
       writeFileSync(join(dir, "brief.md"), "Epic brief from file");
-      await expect(applyPlan({ title: "Bad", slices: [{ key: "a", title: "A", after: ["missing"] }] }, dir, "o/r", ops)).rejects.toThrow(/Unknown 'after'/);
+      // Unknown ref and cyclic plan must BOTH roll back completely (0 tasks left)
+      expect(() => importPlan(store, resolvePlanFiles({ title: "Bad", slices: [{ key: "a", title: "A", after: ["missing"] }] }, dir, "o/r"))).toThrow(/Unknown 'after'/);
+      expect(() => importPlan(store, resolvePlanFiles({ title: "Cyclic", slices: [{ key: "a", title: "A", after: ["b"] }, { key: "b", title: "B", after: ["a"] }] }, dir, "o/r"))).toThrow(/cycle/i);
       expect(store.getTree().length).toBe(0);
 
-      const created = await applyPlan({
+      const nodes = importPlan(store, resolvePlanFiles({
         title: "Big Epic", brief_file: "brief.md",
         slices: [
           { key: "s1", title: "Slice 1", prompt: "AC 1" },
           { key: "s2", title: "Slice 2", prompt: "AC 2", after: ["s1"] },
         ],
-      }, dir, "o/r", ops);
-      expect(created.length).toBe(3);
-      expect(created[0].prompt).toBe("Epic brief from file");
+      }, dir, "o/r"));
+      expect(nodes[0].prompt).toBe("Epic brief from file");
+      expect(nodes[0].children[1].blocked_by).toEqual([nodes[0].children[0].id]);
       expect(store.listReady().map((t) => t.title)).toEqual(["Slice 1"]);
       expect(formatStatus(buildQueueView(store))).toContain("READY (1)");
-      expect(formatTree(store.getTree())).toContain("└─ ");
+      expect(formatTree(nodes)).toContain("└─ ");
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

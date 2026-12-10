@@ -53,11 +53,14 @@ export function getAncestors(store: TaskStore, task: Task): Task[] {
   return chain;
 }
 
-export function buildSpecText(task: Task, ancestors: Task[] = []): string {
-  return [
-    ...ancestors.map((a) => `## Ancestor Brief: ${a.title}` + (a.prompt.trim() ? `\n\n${a.prompt.trim()}` : "")),
-    `## Task: ${task.title}` + (task.prompt.trim() ? `\n\n${task.prompt.trim()}` : ""),
-  ].join("\n\n");
+export function buildSpecText(task: Task, ancestors: Task[] = [], maxChars = 15_500): string {
+  const fmt = (h: string, b: string) => `${h}${b.trim() ? `\n\n${b.trim()}` : ""}`;
+  const clamp = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.max(0, n - 15))}\n...[truncated]`);
+  const leaf = clamp(fmt(`## Task: ${task.title}`, task.prompt), maxChars);
+  let rem = Math.max(0, maxChars - leaf.length - 4);
+  const out: string[] = [];
+  for (const a of ancestors) { if (rem < 40) break; const p = clamp(fmt(`## Ancestor Brief: ${a.title}`, a.prompt), rem); out.push(p); rem -= p.length + 2; }
+  return [...out, leaf].join("\n\n");
 }
 
 export function buildAgentPrompt(task: Task, ancestors: Task[] = []): string {

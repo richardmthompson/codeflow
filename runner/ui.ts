@@ -2,11 +2,10 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
-import { flattenTree, SqliteTaskStore, type Task, type TaskPatch, type TaskStore } from "./store.ts";
+import { flattenTree, SqliteTaskStore, type Task, type TaskNode, type TaskPatch, type TaskStore } from "./store.ts";
 
-export interface QueueView {
-  needs_you: Task[]; working: Task[]; ready: Task[]; blocked: Task[]; done: Task[]; repos: string[];
-}
+export interface QueueView { needs_you: Task[]; working: Task[]; ready: Task[]; blocked: Task[]; done: Task[]; repos: string[]; }
+export interface PlanNode { key?: string; title: string; prompt?: string; priority?: number; after?: string[]; slices?: PlanNode[]; repo?: string; }
 
 export function buildQueueView(store: TaskStore): QueueView {
   const all = flattenTree(store.getTree()), ready = store.listReady(), readyIds = new Set(ready.map((t) => t.id));
@@ -23,6 +22,35 @@ export function buildQueueView(store: TaskStore): QueueView {
   return { needs_you, working, ready, blocked, done: done.slice(0, 30), repos: [...repoSet].sort() };
 }
 
+/** Atomically validates & creates a full epic/slice tree + dependency edges inside one DB transaction. */
+export function importPlan(store: TaskStore, plan: PlanNode, fallbackRepo = ""): TaskNode[] {
+  const repo = (plan.repo || fallbackRepo || "").trim();
+  if (!repo) throw new Error("Plan requires 'repo'");
+  const keys = new Set<string>();
+  const validate = (s: PlanNode) => {
+    if (!s?.title?.trim()) throw new Error("Every plan node requires a non-empty 'title'");
+    if (s.key) { if (keys.has(s.key)) throw new Error(`Duplicate slice key: ${s.key}`); keys.add(s.key); }
+    for (const c of s.slices ?? []) validate(c);
+  };
+  const checkRefs = (s: PlanNode) => { for (const a of s.after ?? []) if (!keys.has(a) && !a.startsWith("cf-")) throw new Error(`Unknown 'after' key: ${a}`); for (const c of s.slices ?? []) checkRefs(c); };
+  validate(plan); checkRefs(plan);
+  const run = () => {
+    const keyToId = new Map<string, string>(), pending: [string, string][] = [];
+    let rootId = "";
+    const addNode = (s: PlanNode, parentId: string | null) => {
+      const t = store.createTask({ repo, title: s.title, prompt: s.prompt ?? "", parent_id: parentId, priority: s.priority });
+      if (!rootId) rootId = t.id;
+      if (s.key) keyToId.set(s.key, t.id);
+      for (const a of s.after ?? []) pending.push([t.id, a]);
+      for (const c of s.slices ?? []) addNode(c, t.id);
+    };
+    addNode(plan, null);
+    for (const [id, ref] of pending) store.addDep(id, keyToId.get(ref) ?? ref);
+    return store.getTree(rootId);
+  };
+  return store instanceof SqliteTaskStore ? store.withTx(run) : run();
+}
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 
@@ -37,11 +65,7 @@ export function resolveSafeLogPath(taskId: string, logsDir: string): string | nu
 function readTail(path: string | null, maxBytes = 32_768): string {
   if (!path || !existsSync(path)) return "";
   const size = statSync(path).size, start = Math.max(0, size - maxBytes), fd = openSync(path, "r");
-  try {
-    const buf = Buffer.alloc(size - start);
-    readSync(fd, buf, 0, buf.length, start);
-    return buf.toString("utf8");
-  } finally { closeSync(fd); }
+  try { const b = Buffer.alloc(size - start); readSync(fd, b, 0, b.length, start); return b.toString("utf8"); } finally { closeSync(fd); }
 }
 
 function streamTaskLogs(store: TaskStore, id: string, logsDir: string): Response {
@@ -53,26 +77,15 @@ function streamTaskLogs(store: TaskStore, id: string, logsDir: string): Response
     start(ctrl) {
       const send = (ev: string, data: unknown) => ctrl.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
       const poll = () => {
-        const task = find();
-        if (!task) { clearInterval(timer); ctrl.close(); return; }
+        const task = find(); if (!task) { clearInterval(timer); ctrl.close(); return; }
         const safePath = resolveSafeLogPath(id, logsDir);
         if (safePath) {
-          const size = statSync(safePath).size;
-          if (size < offset) offset = 0;
-          if (size > offset) {
-            const fd = openSync(safePath, "r");
-            try {
-              const buf = Buffer.alloc(size - offset);
-              readSync(fd, buf, 0, buf.length, offset);
-              offset = size;
-              send("log", buf.toString("utf8"));
-            } finally { closeSync(fd); }
-          }
+          const size = statSync(safePath).size; if (size < offset) offset = 0;
+          if (size > offset) { const fd = openSync(safePath, "r"); try { const b = Buffer.alloc(size - offset); readSync(fd, b, 0, b.length, offset); offset = size; send("log", b.toString("utf8")); } finally { closeSync(fd); } }
         }
         send("status", { status: task.status, step: task.step, pr_url: task.pr_url, notes: task.notes });
       };
-      poll();
-      timer = setInterval(() => { try { poll(); } catch { clearInterval(timer); } }, 750);
+      poll(); timer = setInterval(() => { try { poll(); } catch { clearInterval(timer); } }, 750);
     },
     cancel() { if (timer) clearInterval(timer); },
   });
@@ -97,9 +110,8 @@ function checkMutationSecurity(req: Request, needsJsonBody: boolean): Response |
     try { if (!host || new URL(origin).host !== host) return json({ error: "Cross-origin mutation rejected" }, 403); }
     catch { return json({ error: "Invalid Origin header" }, 403); }
   }
-  if (needsJsonBody) {
-    const ct = (req.headers.get("content-type") || "").toLowerCase();
-    if (!ct.startsWith("application/json")) return json({ error: "Content-Type must be application/json" }, 415);
+  if (needsJsonBody && !(req.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
+    return json({ error: "Content-Type must be application/json" }, 415);
   }
   return null;
 }
@@ -109,28 +121,24 @@ const HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 :root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--tx)}
 header{display:flex;justify-content:space-between;align-items:center;padding:12px 20px;border-bottom:1px solid var(--bd);background:var(--card)}
-main{max-width:1160px;margin:0 auto;padding:16px 20px;display:grid;grid-template-columns:1fr 340px;gap:16px}
-@media(max-width:900px){main{grid-template-columns:1fr}}
+main{max-width:1160px;margin:0 auto;padding:16px 20px;display:grid;grid-template-columns:1fr 340px;gap:16px}@media(max-width:900px){main{grid-template-columns:1fr}}
 h1{font-size:16px;margin:0}h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:16px 0 8px}
 .sec-needs h2{color:var(--warn)}.sec-work h2{color:var(--acc)}.sec-done h2{color:var(--ok)}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin-bottom:8px}
-.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
-.meta{font-size:12px;color:var(--mut)}.badge{font-size:11px;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--bd)}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}.meta{font-size:12px;color:var(--mut)}
+.badge{font-size:11px;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--bd)}
 .b-pr_open{color:var(--warn);border-color:var(--warn)}.b-failed,.b-blocked{color:var(--err);border-color:var(--err)}
 .b-running,.b-reviewing{color:var(--acc);border-color:var(--acc)}.b-done{color:var(--ok);border-color:var(--ok)}
 button,input,textarea{font:inherit;color:var(--tx);background:#0d1117;border:1px solid var(--bd);border-radius:6px;padding:6px 8px}
-button{cursor:pointer;background:#21262d;font-size:12px}button:hover{border-color:var(--acc)}
-button.pri{background:#1f6feb;border-color:#388bfd}a{color:var(--acc);text-decoration:none}
-form{display:flex;flex-direction:column;gap:8px}textarea{min-height:80px;resize:vertical}
+button{cursor:pointer;background:#21262d;font-size:12px}button:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#388bfd}
+a{color:var(--acc);text-decoration:none}form{display:flex;flex-direction:column;gap:8px}textarea{min-height:80px;resize:vertical}
 #logbox{background:#010409;border:1px solid var(--bd);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;max-height:360px;overflow:auto;white-space:pre-wrap;display:none}
 .tree-node{margin-left:16px;border-left:1px solid var(--bd);padding-left:10px}
 </style></head><body>
 <header><h1>codeflow <span class="meta" id="hdr"></span></h1>
 <div class="row"><button data-ui="view" id="vbtn">Tree View</button><button data-ui="refresh">Refresh</button></div></header>
-<main><section>
-  <pre id="logbox"></pre><div id="queue"></div><div id="tree" style="display:none"></div>
-</section><aside class="card" style="align-self:start">
-  <h2 style="margin-top:0">Enqueue Task</h2>
+<main><section><pre id="logbox"></pre><div id="queue"></div><div id="tree" style="display:none"></div></section>
+<aside class="card" style="align-self:start"><h2 style="margin-top:0">Enqueue Task</h2>
   <form id="addForm">
     <input name="repo" list="repos" placeholder="owner/repo" required><datalist id="repos"></datalist>
     <input name="title" placeholder="Short task title" required>
@@ -209,6 +217,10 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
           const err = checkMutationSecurity(req, true); if (err) return err;
           return json(store.createTask(await req.json()), 201);
         }
+        if (req.method === "POST" && pathname === "/api/plan") {
+          const err = checkMutationSecurity(req, true); if (err) return err;
+          return json(importPlan(store, await req.json()), 201);
+        }
         const m = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(dep|cancel|retry|logs))?$/);
         if (m) {
           const [, id, sub] = m;
@@ -216,15 +228,8 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
             const task = flattenTree(store.getTree()).find((t) => t.id === id);
             return task ? json({ ...task, log_tail: readTail(resolveSafeLogPath(id, logsDir)) }) : json({ error: "Not found" }, 404);
           }
-          if (!sub && req.method === "PATCH") {
-            const err = checkMutationSecurity(req, true); if (err) return err;
-            return json(store.updateTask(id, sanitizePublicPatch(await req.json())));
-          }
-          if (sub === "dep" && req.method === "POST") {
-            const err = checkMutationSecurity(req, true); if (err) return err;
-            store.addDep(id, ((await req.json()) as { blocked_by: string }).blocked_by);
-            return json({ ok: true });
-          }
+          if (!sub && req.method === "PATCH") { const err = checkMutationSecurity(req, true); if (err) return err; return json(store.updateTask(id, sanitizePublicPatch(await req.json()))); }
+          if (sub === "dep" && req.method === "POST") { const err = checkMutationSecurity(req, true); if (err) return err; store.addDep(id, ((await req.json()) as { blocked_by: string }).blocked_by); return json({ ok: true }); }
           if ((sub === "cancel" || sub === "retry") && req.method === "POST") {
             const err = checkMutationSecurity(req, false); if (err) return err;
             return json(store.updateTask(id, sub === "cancel" ? { status: "blocked", step: null, notes: "Cancelled by user" } : { status: "queued", step: null, notes: null }));
@@ -232,14 +237,9 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
           if (sub === "logs" && req.method === "GET") return streamTaskLogs(store, id, logsDir);
         }
         return json({ error: "Not found" }, 404);
-      } catch (err) {
-        return json({ error: err instanceof Error ? err.message : String(err) }, 400);
-      }
+      } catch (err) { return json({ error: err instanceof Error ? err.message : String(err) }, 400); }
     },
   });
 }
 
-if (import.meta.main) {
-  const srv = createUiServer(new SqliteTaskStore());
-  console.log(`codeflow UI listening on http://${srv.hostname}:${srv.port}`);
-}
+if (import.meta.main) { const srv = createUiServer(new SqliteTaskStore()); console.log(`codeflow UI listening on http://${srv.hostname}:${srv.port}`); }

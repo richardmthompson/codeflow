@@ -86,6 +86,7 @@ export class SqliteTaskStore implements TaskStore {
     this.db.exec(SCHEMA);
   }
   close() { this.db.close(); }
+  withTx<T>(fn: () => T): T { return this.db.transaction(fn)(); }
 
   private depMap(): Map<string, string[]> {
     const map = new Map<string, string[]>();

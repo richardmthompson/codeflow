@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { flattenTree, SqliteTaskStore, type CreateTaskInput, type Task, type TaskNode } from "./store.ts";
-import { buildQueueView, type QueueView } from "./ui.ts";
+import { buildQueueView, importPlan, type PlanNode, type QueueView } from "./ui.ts";
 
 const API_URL = () => (process.env.CODEFLOW_API_URL || "http://100.111.237.75:8780").replace(/\/$/, "");
 
@@ -51,43 +51,22 @@ export function formatTree(nodes: TaskNode[], prefix = ""): string {
   return lines.join("\n");
 }
 
-export interface PlanSlice {
-  key?: string; title: string; prompt?: string; brief?: string; brief_file?: string;
-  priority?: number; after?: string[]; slices?: PlanSlice[];
-}
-export interface PlanFile extends PlanSlice { repo?: string; }
+export interface PlanInput extends PlanNode { brief?: string; brief_file?: string; slices?: PlanInput[]; }
 
-export async function applyPlan(
-  plan: PlanFile, baseDir: string, fallbackRepo: string,
-  ops: { create: (i: CreateTaskInput) => Promise<Task>; dep: (id: string, b: string) => Promise<void> },
-): Promise<Task[]> {
-  const repo = (plan.repo || fallbackRepo || "").trim();
-  if (!repo) throw new Error("Plan requires 'repo' or --repo (or git origin remote)");
-  const keys = new Set<string>();
-  const validate = (s: PlanSlice) => {
-    if (!s.title?.trim()) throw new Error("Every plan node requires a non-empty 'title'");
-    if (s.key) { if (keys.has(s.key)) throw new Error(`Duplicate slice key: ${s.key}`); keys.add(s.key); }
-    for (const c of s.slices ?? []) validate(c);
-  };
-  validate(plan);
-  const checkRefs = (s: PlanSlice) => {
-    for (const a of s.after ?? []) if (!keys.has(a) && !a.startsWith("cf-")) throw new Error(`Unknown 'after' key: ${a}`);
-    for (const c of s.slices ?? []) checkRefs(c);
-  };
-  checkRefs(plan);
-
-  const keyToId = new Map<string, string>(), created: Task[] = [], pendingDeps: [string, string][] = [];
-  const createNode = async (s: PlanSlice, parentId: string | null) => {
+/** Resolves brief/brief_file locally on the client before atomic submission to POST /api/plan. */
+export function resolvePlanFiles(plan: PlanInput, baseDir: string, fallbackRepo = ""): PlanNode {
+  const walk = (s: PlanInput, isRoot: boolean): PlanNode => {
     const prompt = s.brief_file ? readFileSync(resolve(baseDir, s.brief_file), "utf8") : (s.brief ?? s.prompt ?? "");
-    const t = await ops.create({ repo, title: s.title, prompt, parent_id: parentId, priority: s.priority });
-    created.push(t);
-    if (s.key) keyToId.set(s.key, t.id);
-    for (const a of s.after ?? []) pendingDeps.push([t.id, a]);
-    for (const c of s.slices ?? []) await createNode(c, t.id);
+    return {
+      ...(isRoot ? { repo: (s.repo || fallbackRepo || "").trim() } : {}),
+      ...(s.key ? { key: s.key } : {}),
+      title: s.title, prompt,
+      ...(s.priority !== undefined ? { priority: s.priority } : {}),
+      ...(s.after?.length ? { after: s.after } : {}),
+      ...(s.slices?.length ? { slices: s.slices.map((c) => walk(c, false)) } : {}),
+    };
   };
-  await createNode(plan, null);
-  for (const [id, ref] of pendingDeps) await ops.dep(id, keyToId.get(ref) ?? ref);
-  return created;
+  return walk(plan, true);
 }
 
 function parseFlags(argv: string[]) {
@@ -109,7 +88,7 @@ function usage() {
     "  cf status                                                Torch-style 'Whose turn?' queue dump",
     "  cf ready | cf tree [root-id]                             Ready leaves or hierarchical task tree",
     "  cf add <title> [--repo o/r] [--prompt text] [--file md] [--parent id] [--after id] [--priority n]",
-    "  cf plan <plan.json | -> [--repo o/r]                     Create epic + nested slices + deps from JSON",
+    "  cf plan <plan.json | -> [--repo o/r]                     Atomically create epic + nested slices + deps",
     "  cf split <parent-id> <title1> <title2>... [--chain]",
     "  cf dep <task-id> <blocked-by-id> | cf retry <id> | cf cancel <id>",
   ].join("\n"));
@@ -122,10 +101,6 @@ async function main() {
   const localStore = (flags.local || process.env.CODEFLOW_LOCAL === "1") ? new SqliteTaskStore() : null;
   const createTask = async (input: CreateTaskInput) =>
     localStore ? localStore.createTask(input) : api<Task>("/api/tasks", { method: "POST", body: JSON.stringify(input) });
-  const addDep = async (id: string, b: string) => {
-    if (localStore) localStore.addDep(id, b);
-    else await api(`/api/tasks/${encodeURIComponent(id)}/dep`, { method: "POST", body: JSON.stringify({ blocked_by: b }) });
-  };
 
   try {
     if (cmd === "status") {
@@ -154,12 +129,11 @@ async function main() {
     } else if (cmd === "plan") {
       const file = pos[1];
       if (!file) throw new Error("Usage: cf plan <plan.json | -> [--repo owner/repo]");
-      const plan = JSON.parse(readText(file)) as PlanFile;
+      const raw = JSON.parse(readText(file)) as PlanInput;
       const baseDir = file === "-" ? process.cwd() : dirname(resolve(file));
-      const created = await applyPlan(plan, baseDir, (flags.repo ? String(flags.repo) : detectCurrentRepo()) || "", { create: createTask, dep: addDep });
-      const root = created[0];
-      const nodes = localStore ? localStore.getTree(root.id) : await api<TaskNode[]>(`/api/tree?root=${encodeURIComponent(root.id)}`);
-      console.log(flags.json ? JSON.stringify(created, null, 2) : formatTree(nodes));
+      const resolved = resolvePlanFiles(raw, baseDir, (flags.repo ? String(flags.repo) : detectCurrentRepo()) || "");
+      const nodes = localStore ? importPlan(localStore, resolved) : await api<TaskNode[]>("/api/plan", { method: "POST", body: JSON.stringify(resolved) });
+      console.log(flags.json ? JSON.stringify(flattenTree(nodes), null, 2) : formatTree(nodes));
     } else if (cmd === "split") {
       const [parentId, ...titles] = pos.slice(1);
       if (!parentId || !titles.length) throw new Error("Usage: cf split <parent-id> <child1> <child2>... [--chain]");
@@ -176,7 +150,8 @@ async function main() {
     } else if (cmd === "dep") {
       const [, taskId, blockerId] = pos;
       if (!taskId || !blockerId) throw new Error("Usage: cf dep <task-id> <blocked-by-id>");
-      await addDep(taskId, blockerId);
+      if (localStore) localStore.addDep(taskId, blockerId);
+      else await api(`/api/tasks/${encodeURIComponent(taskId)}/dep`, { method: "POST", body: JSON.stringify({ blocked_by: blockerId }) });
       console.log(`${taskId} now waits on ${blockerId}`);
     } else if (cmd === "retry" || cmd === "cancel") {
       const id = pos[1];
