@@ -64,8 +64,8 @@ jobs:
           done < <(git diff --no-renames --numstat "origin/${BASE_REF}...HEAD")
           [ "$NON_TEST_LOC" -gt 300 ] && REASONS+=("size:${NON_TEST_LOC}>300")
           if [ "${#REASONS[@]}" -gt 0 ]; then
-            gh label create high-risk --color B60205 --description "Touches risky path or >300 non-test LOC" --force >/dev/null 2>&1 || true
-            gh pr edit "$PR_NUM" --add-label high-risk
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/labels" -f name=high-risk -f color=B60205 -f description="Touches risky path or >300 non-test LOC" >/dev/null 2>&1 || true
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUM}/labels" -f "labels[]=high-risk" >/dev/null
             printf '### Risk Flags (`high-risk` applied)\n- %s\n' "${REASONS[@]}" >> "$GITHUB_STEP_SUMMARY"
           else
             printf '### Risk Check\nNo high-risk paths detected (%d non-test LOC).\n' "$NON_TEST_LOC" >> "$GITHUB_STEP_SUMMARY"
