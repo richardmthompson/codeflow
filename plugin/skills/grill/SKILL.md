@@ -30,4 +30,4 @@ Output a concise brief (inline, or saved only if multi-PR work needs persistence
 3. **Vertical PR Slices** *(only if >1 PR)*: Ordered, independently mergeable PRs (1–2 lines each + dependencies).
 4. **Acceptance Criteria:** Concrete, observable `Given / When / Then` checks (or numbered verifiable behaviors) that tests or `/verify` can prove directly.
 
-Keep the brief proportional to the ambiguity—never pad a simple feature into a multi-page spec.
+For multi-PR work handed off to the unattended runner, offer to write and enqueue a `cf plan <plan.json>` file (epic brief + slices with per-slice acceptance criteria and `after` dependencies). Keep the brief proportional to the ambiguity—never pad a simple feature into a multi-page spec.

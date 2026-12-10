@@ -77,7 +77,8 @@ Point `cf` at your VPS Queue UI (or use `--local` / `CODEFLOW_LOCAL=1` for local
 export CODEFLOW_API_URL="http://<tailscale-ip>:8780"
 
 cf status                                                # "Whose turn?" dump (NEEDS YOU / WORKING / READY / BLOCKED / DONE)
-cf add "Fix billing webhook retry" --prompt "..."        # Infers owner/repo from git origin
+cf add "Fix billing webhook retry" --file brief.md       # Infers owner/repo from git origin (--prompt or --file)
+cf plan plan.json                                        # Enqueue an epic brief + nested slices + dependencies in one shot
 cf split <parent-id> "Add schema" "Wire handler" --chain # Subdivide into ordered child leaves
 cf dep <task-id> <blocked-by-id>                         # Cycle-checked dependency (including inherited blockers)
 cf ready                                                 # Unblocked leaf tasks

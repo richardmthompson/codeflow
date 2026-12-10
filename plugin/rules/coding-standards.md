@@ -10,6 +10,7 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
 - Scope strictly to the requested change. No drive-by refactors, speculative abstractions, or unrequested features.
 - Guard against monolith growth: extract clean cohesive helpers/modules instead of appending indefinitely to large files.
 - Reuse existing patterns and utilities before creating new ones.
+- Update the canonical doc wholesale on design changes instead of creating duplicate summaries or appending dated patches.
 - Keep test lines proportional (~1–2x changed code lines; higher only for parsers, security boundaries, or state transitions). Add golden fixtures only when existing cases cannot cover the behavior.
 
 ## 3. Prove Behavior on the Real Surface

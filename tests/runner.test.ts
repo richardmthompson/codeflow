@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteTaskStore } from "../runner/store.ts";
-import { buildQueueView, createUiServer, resolveSafeLogPath } from "../runner/ui.ts";
-import { buildPrBody, loadWorkerConfig, recoverInterrupted, runTask, sanitizeRepoDirName } from "../runner/worker.ts";
-import { formatStatus, formatTree, parseRepoFromRemote } from "../runner/cli.ts";
+import { buildQueueView, createUiServer, importPlan, resolveSafeLogPath } from "../runner/ui.ts";
+import { buildPrBody, buildSpecText, getAncestors, loadWorkerConfig, recoverInterrupted, runTask, sanitizeRepoDirName } from "../runner/worker.ts";
+import { formatStatus, formatTree, parseRepoFromRemote, resolvePlanFiles } from "../runner/cli.ts";
 
 describe("SqliteTaskStore", () => {
   test("enforces leaf readiness, ancestor prerequisites, cycle rejection, transactional rollback, and parent reopen", () => {
@@ -169,6 +169,37 @@ describe("Worker deterministic lifecycle", () => {
       expect(result.notes).toContain("SKIPPED");
       expect(readFileSync(result.log_path!, "utf8")).toContain("PR OPEN");
 
+      // Verify 3-level ancestor brief is passed via --spec AND leaf AC survives >16KB ancestor brief
+      const epic = store.createTask({ repo: originRepo, title: "Math Epic", prompt: "Decision: pure functions only" });
+      const comp = store.createTask({ repo: originRepo, title: "Ops Component", parent_id: epic.id, prompt: "Export from math.ts" });
+      const leaf = store.createTask({ repo: originRepo, title: "Add mul", parent_id: comp.id, prompt: "AC: mul(2,3) === 6" });
+      expect(getAncestors(store, leaf).map((a) => a.title)).toEqual(["Math Epic", "Ops Component"]);
+      const bigSpec = buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }, comp], 15_500);
+      expect(bigSpec).toContain("Export from math.ts");
+      expect(bigSpec).toContain("AC: mul(2,3) === 6");
+      expect(bigSpec).toContain("...[truncated]");
+      expect(bigSpec.length).toBeLessThanOrEqual(16_000);
+      // Uncapped builder spec preserves >16KB content without truncating
+      expect(buildSpecText(leaf, [{ ...epic, prompt: "X".repeat(20_000) }]).length).toBeGreaterThan(20_000);
+
+      const fakeReview = join(dir, "fake-review.ts");
+      const capturedSpec = join(dir, "captured-spec.txt");
+      writeFileSync(fakeReview, `
+        import { readFileSync, writeFileSync } from "node:fs";
+        const a = process.argv.slice(2);
+        if (a.includes("--check-only")) { console.log(JSON.stringify({ status: "REQUIRED", riskyFiles: [], nonTestLines: 100 })); process.exit(0); }
+        const si = a.indexOf("--spec");
+        if (si === -1 || !a[si + 1]) { console.error("missing --spec"); process.exit(2); }
+        writeFileSync(${JSON.stringify(capturedSpec)}, readFileSync(a[si + 1], "utf8"));
+        console.log("VERDICT: PASS");
+      `);
+      const reviewed = await runTask(store, leaf, { ...cfg, reviewDiffPath: fakeReview }, { dryPublish: true, agentCmd: () => ["bun", "-e", fakeBuilder] });
+      expect(reviewed.status).toBe("pr_open");
+      const specBody = readFileSync(capturedSpec, "utf8");
+      expect(specBody).toContain("Decision: pure functions only");
+      expect(specBody).toContain("Export from math.ts");
+      expect(specBody).toContain("AC: mul(2,3) === 6");
+
       // Fail-closed review check: broken reviewDiffPath must mark task blocked, never pr_open
       const task2 = store.createTask({ repo: originRepo, title: "Fail closed review" });
       const badCfg = { ...cfg, reviewDiffPath: join(dir, "nonexistent-review.ts") };
@@ -202,15 +233,35 @@ describe("Worker deterministic lifecycle", () => {
 });
 
 describe("CLI helpers & repo invariants", () => {
-  test("parses GitHub remotes and formats Torch-style status and tree", () => {
+  test("parses GitHub remotes, imports cf plan atomically with rollback on cycle, and returns fresh deps", () => {
     expect(parseRepoFromRemote("https://github.com/richardmthompson/codeflow.git")).toBe("richardmthompson/codeflow");
     expect(parseRepoFromRemote("git@github.com:richardmthompson/salesbot.git")).toBe("richardmthompson/salesbot");
     const store = new SqliteTaskStore(":memory:");
-    const p = store.createTask({ repo: "o/r", title: "Parent" });
-    store.createTask({ repo: "o/r", title: "Child", parent_id: p.id });
-    expect(formatStatus(buildQueueView(store))).toContain("READY (1)");
-    expect(formatTree(store.getTree())).toContain("└─ ");
-    store.close();
+    const dir = mkdtempSync(join(tmpdir(), "cf-plan-"));
+    try {
+      writeFileSync(join(dir, "brief.md"), "Epic brief from file");
+      // Unknown ref, malformed slices, and cyclic plan must ALL fail & roll back cleanly
+      expect(() => resolvePlanFiles({ title: "Bad", slices: { title: "NotArr" } as never }, dir, "o/r")).toThrow(/array/);
+      expect(() => importPlan(store, resolvePlanFiles({ title: "Bad", slices: [{ key: "a", title: "A", after: ["missing"] }] }, dir, "o/r"))).toThrow(/Unknown 'after'/);
+      expect(() => importPlan(store, resolvePlanFiles({ title: "Cyclic", slices: [{ key: "a", title: "A", after: ["b"] }, { key: "b", title: "B", after: ["a"] }] }, dir, "o/r"))).toThrow(/cycle/i);
+      expect(store.getTree().length).toBe(0);
+
+      const nodes = importPlan(store, resolvePlanFiles({
+        title: "Big Epic", brief_file: "brief.md",
+        slices: [
+          { key: "s1", title: "Slice 1", prompt: "AC 1" },
+          { key: "s2", title: "Slice 2", prompt: "AC 2", after: ["s1"] },
+        ],
+      }, dir, "o/r"));
+      expect(nodes[0].prompt).toBe("Epic brief from file");
+      expect(nodes[0].children[1].blocked_by).toEqual([nodes[0].children[0].id]);
+      expect(store.listReady().map((t) => t.title)).toEqual(["Slice 1"]);
+      expect(formatStatus(buildQueueView(store))).toContain("READY (1)");
+      expect(formatTree(nodes)).toContain("└─ ");
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("keeps workflows/codeflow-gate.yml synced with .github and enforces all LOC budgets", () => {
