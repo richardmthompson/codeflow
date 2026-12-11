@@ -145,7 +145,7 @@ const api=(p,o)=>fetch(p,{headers:{"content-type":"application/json"},...o}).the
 const btn=(act,id,lbl,extra="")=>'<button data-act="'+act+'" data-id="'+esc(id)+'"'+extra+'>'+lbl+'</button>';
 function card(t,sec){
   const pr=safeUrl(t.pr_url),p=Number(t.priority)||100,btns=[];
-  if(pr)btns.push('<a class="badge b-pr_open" target="_blank" href="'+esc(pr)+'">Open PR ↗</a>');
+  if(pr)btns.push('<a class="badge" target="_blank" href="'+esc(pr)+'">'+(t.status==="blocked"?"View Draft PR ↗":"View PR ↗")+'</a>');
   btns.push(btn("log",t.id,"Log"));
   if(sec==="ready"){btns.push(btn("pri",t.id,"↑",' data-p="'+(p-10)+'"'));btns.push(btn("pri",t.id,"↓",' data-p="'+(p+10)+'"'));}
   if(["running","reviewing","queued"].includes(t.status))btns.push(btn("cancel",t.id,"Cancel"));
