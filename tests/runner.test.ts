@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteTaskStore } from "../runner/store.ts";
 import { buildQueueView, createUiServer, importPlan, resolveSafeLogPath } from "../runner/ui.ts";
-import { buildPrBody, buildSpecText, getAncestors, loadWorkerConfig, recoverInterrupted, runTask, sanitizeRepoDirName } from "../runner/worker.ts";
+import { buildPrBody, buildSpecText, formatClaudeStreamLine, getAncestors, loadWorkerConfig, recoverInterrupted, runTask, sanitizeRepoDirName } from "../runner/worker.ts";
 import { formatStatus, formatTree, parseRepoFromRemote, resolvePlanFiles } from "../runner/cli.ts";
 
 describe("SqliteTaskStore", () => {
@@ -119,6 +119,13 @@ describe("Queue UI & HTTP API", () => {
 
       const cancelled = await (await fetch(`${base}/api/tasks/${created.id}/cancel`, { method: "POST" })).json();
       expect(cancelled.status).toBe("blocked");
+      const continued = await (await fetch(`${base}/api/tasks/${created.id}/continue`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ notes: "Fix review findings" }),
+      })).json();
+      expect(continued.status).toBe("queued");
+      expect(continued.step).toBe("resume");
+      const markedDone = await (await fetch(`${base}/api/tasks/${created.id}/done`, { method: "POST" })).json();
+      expect(markedDone.status).toBe("done");
       const retried = await (await fetch(`${base}/api/tasks/${created.id}/retry`, { method: "POST" })).json();
       expect(retried.status).toBe("queued");
     } finally {
@@ -200,6 +207,13 @@ describe("Worker deterministic lifecycle", () => {
       expect(specBody).toContain("Export from math.ts");
       expect(specBody).toContain("AC: mul(2,3) === 6");
 
+      // Salvage-on-timeout: if builder edits files then hangs past timeout, passing tests + forced review produce pr_open
+      const taskTimeout = store.createTask({ repo: originRepo, title: "Salvage timed out build" });
+      const slowBuilder = `${fakeBuilder}\nawait new Promise(() => {});`;
+      const salvaged = await runTask(store, taskTimeout, { ...cfg, taskTimeoutMs: 400, reviewDiffPath: fakeReview }, { dryPublish: true, agentCmd: () => ["bun", "-e", slowBuilder] });
+      expect(salvaged.status).toBe("pr_open");
+      expect(salvaged.notes).toContain("salvaged after timeout");
+
       // Fail-closed review check: broken reviewDiffPath must mark task blocked, never pr_open
       const task2 = store.createTask({ repo: originRepo, title: "Fail closed review" });
       const badCfg = { ...cfg, reviewDiffPath: join(dir, "nonexistent-review.ts") };
@@ -228,6 +242,13 @@ describe("Worker deterministic lifecycle", () => {
 
     const body = buildPrBody({ task: t, testCmd: "bun test", testPassed: true, reviewStatus: "PASS (codex)" });
     expect(body.split(/\s+/).length).toBeLessThanOrEqual(300);
+
+    // Claude stream-json formatting extracts tool_use, text, and final cost
+    expect(formatClaudeStreamLine(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Edit", input: { file_path: "src/app.ts" } }] } })).text).toBe("[claude] Edit: src/app.ts");
+    const fin = formatClaudeStreamLine(JSON.stringify({ type: "result", num_turns: 12, total_cost_usd: 1.45 }));
+    expect(fin.costUsd).toBe(1.45);
+    expect(fin.text).toContain("$1.45");
+    expect(formatClaudeStreamLine(JSON.stringify({ type: "result", is_error: true, subtype: "error_max_turns", errors: ["hit turn limit"] })).text).toContain("hit turn limit");
     store.close();
   });
 });

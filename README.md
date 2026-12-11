@@ -144,7 +144,8 @@ Run on a hardened Linux VPS with **two separate non-sudo users** (`gh-runner` fo
 | `CODEFLOW_MODEL` | `sonnet` / `gpt-5.4` | Builder model |
 | `CODEFLOW_EFFORT` | `high` | Builder reasoning effort |
 | `CODEFLOW_MAX_CONCURRENT` | `2` | Max concurrent tasks across distinct repos (always max 1 per repo) |
-| `CODEFLOW_TASK_TIMEOUT_MS` | `1800000` | Per-turn wall-clock timeout (30 min) with process-group teardown |
+| `CODEFLOW_TASK_TIMEOUT_MS` | `3600000` | Per-turn wall-clock timeout (60 min) with process-group teardown & salvage-on-timeout |
+| `CODEFLOW_REVIEW_MAX_KB` | `400` | Max prompt size (KB) passed to `review-diff` |
 | `GH_TOKEN` | *(from `gh` config)* | Fine-grained GitHub PAT (Contents/PRs/Issues/Actions, no `main` bypass) |
 | `CODEFLOW_TELEGRAM_TOKEN` / `CODEFLOW_TELEGRAM_CHAT_ID` | *(unset)* | Optional Telegram alerts when a PR opens or a task fails/blocks |
 
