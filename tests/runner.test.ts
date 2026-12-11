@@ -200,10 +200,10 @@ describe("Worker deterministic lifecycle", () => {
       expect(specBody).toContain("Export from math.ts");
       expect(specBody).toContain("AC: mul(2,3) === 6");
 
-      // Salvage-on-timeout: if builder edits files then hangs past timeout, passing tests still produce pr_open
+      // Salvage-on-timeout: if builder edits files then hangs past timeout, passing tests + forced review produce pr_open
       const taskTimeout = store.createTask({ repo: originRepo, title: "Salvage timed out build" });
       const slowBuilder = `${fakeBuilder}\nawait new Promise(() => {});`;
-      const salvaged = await runTask(store, taskTimeout, { ...cfg, taskTimeoutMs: 400 }, { dryPublish: true, agentCmd: () => ["bun", "-e", slowBuilder] });
+      const salvaged = await runTask(store, taskTimeout, { ...cfg, taskTimeoutMs: 400, reviewDiffPath: fakeReview }, { dryPublish: true, agentCmd: () => ["bun", "-e", slowBuilder] });
       expect(salvaged.status).toBe("pr_open");
       expect(salvaged.notes).toContain("salvaged after timeout");
 
@@ -241,6 +241,7 @@ describe("Worker deterministic lifecycle", () => {
     const fin = formatClaudeStreamLine(JSON.stringify({ type: "result", num_turns: 12, total_cost_usd: 1.45 }));
     expect(fin.costUsd).toBe(1.45);
     expect(fin.text).toContain("$1.45");
+    expect(formatClaudeStreamLine(JSON.stringify({ type: "result", is_error: true, subtype: "error_max_turns", errors: ["hit turn limit"] })).text).toContain("hit turn limit");
     store.close();
   });
 });

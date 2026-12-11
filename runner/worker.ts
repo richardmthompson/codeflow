@@ -106,7 +106,7 @@ const runQuick = (cmd: string[], cwd: string) => {
 export function formatClaudeStreamLine(line: string): { text: string | null; costUsd?: number } {
   if (!line.trim().startsWith("{")) return { text: line.trim() || null };
   try {
-    const ev = JSON.parse(line) as { type?: string; total_cost_usd?: number; num_turns?: number; message?: { content?: Array<{ type?: string; name?: string; text?: string; input?: Record<string, unknown> }> } };
+    const ev = JSON.parse(line) as { type?: string; subtype?: string; is_error?: boolean; result?: string; errors?: string[]; total_cost_usd?: number; num_turns?: number; message?: { content?: Array<{ type?: string; name?: string; text?: string; input?: Record<string, unknown> }> } };
     if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
       const parts = ev.message.content.map((c) => c.type === "tool_use"
         ? `[claude] ${c.name}${(() => { const a = String(c.input?.file_path ?? c.input?.command ?? c.input?.pattern ?? c.input?.path ?? "").replace(/\s+/g, " ").slice(0, 90); return a ? `: ${a}` : ""; })()}`
@@ -115,7 +115,8 @@ export function formatClaudeStreamLine(line: string): { text: string | null; cos
     }
     if (ev.type === "result") {
       const cost = typeof ev.total_cost_usd === "number" ? ev.total_cost_usd : undefined;
-      return { text: `[claude] finished (${ev.num_turns ?? "?"} turns${cost !== undefined ? `, $${cost.toFixed(2)}` : ""})`, costUsd: cost };
+      const errDetail = ev.is_error ? ` ERROR(${ev.subtype ?? "error"}): ${(ev.errors?.join("; ") || ev.result || "").replace(/\s+/g, " ").slice(0, 220)}` : "";
+      return { text: `[claude] finished (${ev.num_turns ?? "?"} turns${cost !== undefined ? `, $${cost.toFixed(2)}` : ""})${errDetail}`, costUsd: cost };
     }
     return { text: null };
   } catch { return { text: line.trim().slice(0, 200) || null }; }
@@ -189,30 +190,26 @@ export async function runTask(
 
   const checkCancel = () => isCancelled(store, task.id);
   const current = () => flattenTree(store.getTree()).find((t) => t.id === task.id) ?? task;
+  let totalCost = 0;
   const fail = async (notes: string, status: "failed" | "blocked" = "failed", prUrl?: string) => {
     if (checkCancel()) return current();
     logLine(logPath, `FINAL [${status}]: ${notes}`);
-    const updated = store.updateTask(task.id, { status, step: null, notes, duration_ms: Date.now() - started, ...(prUrl ? { pr_url: prUrl } : {}) });
+    const updated = store.updateTask(task.id, { status, step: null, notes, duration_ms: Date.now() - started, cost_usd: totalCost || null, ...(prUrl ? { pr_url: prUrl } : {}) });
     await notifyTelegram(cfg, `codeflow [${status}] ${task.repo} — ${task.title}\n${notes}${prUrl ? `\n${prUrl}` : ""}`);
     return updated;
   };
-  const setStep = (step: string, status?: "running" | "reviewing") => {
-    if (checkCancel()) return false;
-    store.updateTask(task.id, status ? { status, step } : { step });
-    return true;
-  };
-  let totalCost = 0;
+  const setStep = (step: string, status?: "running" | "reviewing") => { if (checkCancel()) return false; store.updateTask(task.id, status ? { status, step } : { step }); return true; };
   const runAgent = async (prompt: string) => {
     const r = await runLogged({
       cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree),
       cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder },
       checkCancel, claudeStream: !opts?.agentCmd && cfg.builder === "claude",
     });
-    if (r.costUsd !== undefined) totalCost += r.costUsd;
+    if (r.costUsd !== undefined) { totalCost += r.costUsd; try { store.updateTask(task.id, { cost_usd: totalCost }); } catch {} }
     return r;
   };
 
-  store.updateTask(task.id, { status: "running", step: "prepare", branch, log_path: logPath, notes: null });
+  store.updateTask(task.id, { status: "running", step: "prepare", branch, log_path: logPath, cost_usd: null, notes: null });
 
   // 1. Prepare mirror + fresh worktree (verify origin URL before reuse)
   if (!existsSync(repoDir)) {
@@ -275,7 +272,7 @@ export async function runTask(
   // 4. Cross-model review (fail-closed; max 1 fix turn + 1 delta re-review)
   if (!setStep("review")) return current();
   const reviewer = cfg.builder === "claude" ? "codex" : "claude";
-  let reviewStatus = "", reviewSummary = "", riskyFiles: string[] = [], nonTestLines: number | undefined, reviewBlocked = false;
+  let reviewStatus = "", reviewSummary = "", riskyFiles: string[] = [], nonTestLines: number | undefined, reviewBlocked = salvagedTimeout && !testCmd;
   const checkRes = runQuick(["bun", cfg.reviewDiffPath, "--base", baseRef, "--check-only", "--json", "--cwd", worktree], worktree);
   let check: { status?: string; reason?: string; riskyFiles?: string[]; nonTestLines?: number } | null = null;
   if (checkRes.code === 0) { try { check = JSON.parse(checkRes.stdout); } catch {} }
@@ -283,13 +280,13 @@ export async function runTask(
     reviewStatus = `ERROR (review-diff check failed: exit ${checkRes.code})`; reviewSummary = checkRes.stderr.slice(-600); reviewBlocked = true;
   } else {
     riskyFiles = check.riskyFiles ?? []; nonTestLines = check.nonTestLines;
-    if (check.status === "SKIPPED") { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
+    if (check.status === "SKIPPED" && !salvagedTimeout) { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
     else {
       if (!setStep("review", "reviewing")) return current();
       const specDir = mkdtempSync(join(tmpdir(), "cf-spec-")), specFile = join(specDir, "spec.md");
       writeFileSync(specFile, reviewSpecText, { mode: 0o600, flag: "wx" });
       const runReview = () => runLogged({
-        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--max-kb", String(cfg.reviewMaxKb), "--cwd", worktree],
+        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--max-kb", String(cfg.reviewMaxKb), ...(salvagedTimeout ? ["--force"] : []), "--cwd", worktree],
         cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
       });
       try {
