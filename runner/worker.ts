@@ -174,8 +174,9 @@ async function notifyTelegram(cfg: WorkerConfig, text: string) {
 }
 
 function defaultAgentCmd(cfg: WorkerConfig, cwd: string): string[] {
-  if (cfg.builder === "codex") return ["codex", "exec", "--full-auto", "-C", cwd, "-c", `model="${cfg.model}"`, "-c", `model_reasoning_effort="${cfg.effort}"`, "-"];
-  return ["claude", "-p", "--dangerously-skip-permissions", "--verbose", "--output-format", "stream-json", ...(cfg.model ? ["--model", cfg.model] : []), ...(cfg.effort ? ["--effort", cfg.effort] : [])];
+  return cfg.builder === "codex"
+    ? ["codex", "exec", "--full-auto", "-C", cwd, "-c", `model="${cfg.model}"`, "-c", `model_reasoning_effort="${cfg.effort}"`, "-"]
+    : ["claude", "-p", "--dangerously-skip-permissions", "--verbose", "--output-format", "stream-json", ...(cfg.model ? ["--model", cfg.model] : []), ...(cfg.effort ? ["--effort", cfg.effort] : [])];
 }
 
 export async function runTask(
@@ -200,18 +201,15 @@ export async function runTask(
   };
   const setStep = (step: string, status?: "running" | "reviewing") => { if (checkCancel()) return false; store.updateTask(task.id, status ? { status, step } : { step }); return true; };
   const runAgent = async (prompt: string) => {
-    const r = await runLogged({
-      cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree),
-      cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder },
-      checkCancel, claudeStream: !opts?.agentCmd && cfg.builder === "claude",
-    });
+    const r = await runLogged({ cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree), cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel, claudeStream: !opts?.agentCmd && cfg.builder === "claude" });
     if (r.costUsd !== undefined) { totalCost += r.costUsd; try { store.updateTask(task.id, { cost_usd: totalCost }); } catch {} }
     return r;
   };
 
+  const resuming = task.step === "resume", resumeNote = resuming ? (task.notes || "") : "";
   store.updateTask(task.id, { status: "running", step: "prepare", branch, log_path: logPath, cost_usd: null, notes: null });
 
-  // 1. Prepare mirror + fresh worktree (verify origin URL before reuse)
+  // 1. Prepare mirror + worktree (resumes existing branch when step === "resume")
   if (!existsSync(repoDir)) {
     const c = await runLogged({ cmd: ["git", "clone", expectedUrl, repoDir], cwd: cfg.reposDir, logPath, timeoutMs: 300_000, checkCancel });
     if (c.cancelled) return current(); if (c.code !== 0) return fail(`git clone failed (exit ${c.code})`);
@@ -222,15 +220,21 @@ export async function runTask(
   const fetchRes = await runLogged({ cmd: ["git", "fetch", "origin", "--prune"], cwd: repoDir, logPath, timeoutMs: 120_000, checkCancel });
   if (fetchRes.cancelled) return current(); if (fetchRes.code !== 0) return fail(`git fetch failed (exit ${fetchRes.code})`);
   const baseRef = runQuick(["git", "rev-parse", "--verify", "--quiet", "origin/main"], repoDir).code === 0 ? "origin/main" : "origin/master";
+  const startRef = resuming && runQuick(["git", "rev-parse", "--verify", "--quiet", `origin/${branch}`], repoDir).code === 0 ? `origin/${branch}`
+    : (resuming && runQuick(["git", "rev-parse", "--verify", "--quiet", branch], repoDir).code === 0 ? branch : baseRef);
   runQuick(["git", "worktree", "remove", "--force", worktree], repoDir); runQuick(["git", "worktree", "prune"], repoDir);
-  const wtRes = await runLogged({ cmd: ["git", "worktree", "add", "-B", branch, worktree, baseRef], cwd: repoDir, logPath, timeoutMs: 60_000, checkCancel });
+  const wtRes = await runLogged({ cmd: ["git", "worktree", "add", "-B", branch, worktree, startRef], cwd: repoDir, logPath, timeoutMs: 60_000, checkCancel });
   if (wtRes.cancelled) return current(); if (wtRes.code !== 0) return fail(`git worktree add failed (exit ${wtRes.code})`);
 
   // 2. Build turn (salvage on timeout if worktree already has changes)
   if (!setStep("build")) return current();
   const ancestors = getAncestors(store, task), reviewSpecText = buildSpecText(task, ancestors, 15_500);
-  logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort})...`);
-  const buildRes = await runAgent(buildAgentPrompt(task, ancestors));
+  const prNotes = resuming && task.pr_url ? runQuick(["gh", "pr", "view", task.pr_url, "--json", "body", "--jq", ".body"], worktree).stdout.slice(-3000) : "";
+  const buildPrompt = resuming
+    ? `${buildAgentPrompt(task, ancestors)}\n\n## Follow-Up Turn (existing branch ${branch})\n${resumeNote}${prNotes ? `\n\n## Existing PR Notes\n${prNotes}` : ""}`
+    : buildAgentPrompt(task, ancestors);
+  logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort}${resuming ? ", resume" : ""})...`);
+  const buildRes = await runAgent(buildPrompt);
   if (buildRes.cancelled) return current();
   let salvagedTimeout = false;
   if (buildRes.timedOut) {
@@ -259,14 +263,11 @@ export async function runTask(
 
   const commitAll = (msg: string): string | null => {
     if (!runQuick(["git", "status", "--porcelain"], worktree).stdout) return null;
-    const addRes = runQuick(["git", "add", "-A"], worktree);
-    if (addRes.code !== 0) return `git add failed: ${addRes.stderr.slice(0, 160)}`;
-    const cmRes = runQuick(["git", "commit", "-m", msg], worktree);
-    if (cmRes.code !== 0) return `git commit failed: ${cmRes.stderr.slice(0, 160)}`;
+    const a = runQuick(["git", "add", "-A"], worktree); if (a.code !== 0) return `git add failed: ${a.stderr.slice(0, 160)}`;
+    const c = runQuick(["git", "commit", "-m", msg], worktree); if (c.code !== 0) return `git commit failed: ${c.stderr.slice(0, 160)}`;
     return runQuick(["git", "status", "--porcelain"], worktree).stdout ? "Worktree remained dirty after commit" : null;
   };
-  const cmErr = commitAll(task.title.slice(0, 72));
-  if (cmErr) return fail(cmErr);
+  const cmErr = commitAll(task.title.slice(0, 72)); if (cmErr) return fail(cmErr);
   if (Number(runQuick(["git", "rev-list", "--count", `${baseRef}..HEAD`], worktree).stdout || "0") === 0) return fail("No code changes were produced");
 
   // 4. Cross-model review (fail-closed; max 1 fix turn + 1 delta re-review)
@@ -353,7 +354,7 @@ async function runAsyncBounded(cmd: string[], cwd: string, timeoutMs = 15_000) {
 }
 
 export async function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
-  for (const t of flattenTree(store.getTree()).filter((x) => x.status === "pr_open" && x.pr_url)) {
+  for (const t of flattenTree(store.getTree()).filter((x) => (x.status === "pr_open" || x.status === "blocked") && x.pr_url)) {
     const res = await runAsyncBounded(["gh", "pr", "view", t.pr_url!, "--json", "state"], cfg.reposDir);
     if (res.code !== 0) continue;
     try {

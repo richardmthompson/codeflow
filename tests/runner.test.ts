@@ -119,6 +119,13 @@ describe("Queue UI & HTTP API", () => {
 
       const cancelled = await (await fetch(`${base}/api/tasks/${created.id}/cancel`, { method: "POST" })).json();
       expect(cancelled.status).toBe("blocked");
+      const continued = await (await fetch(`${base}/api/tasks/${created.id}/continue`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ notes: "Fix review findings" }),
+      })).json();
+      expect(continued.status).toBe("queued");
+      expect(continued.step).toBe("resume");
+      const markedDone = await (await fetch(`${base}/api/tasks/${created.id}/done`, { method: "POST" })).json();
+      expect(markedDone.status).toBe("done");
       const retried = await (await fetch(`${base}/api/tasks/${created.id}/retry`, { method: "POST" })).json();
       expect(retried.status).toBe("queued");
     } finally {
