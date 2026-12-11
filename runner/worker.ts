@@ -8,7 +8,7 @@ import { flattenTree, SqliteTaskStore, type Task, type TaskStore } from "./store
 export interface WorkerConfig {
   reposDir: string; worktreesDir: string; logsDir: string; reviewDiffPath: string;
   builder: "claude" | "codex"; model: string; effort: string;
-  pollMs: number; reconcileMs: number; taskTimeoutMs: number; maxConcurrent: number;
+  pollMs: number; reconcileMs: number; taskTimeoutMs: number; maxConcurrent: number; reviewMaxKb: number;
   telegramToken?: string; telegramChatId?: string;
 }
 
@@ -20,7 +20,8 @@ export function loadWorkerConfig(env: Record<string, string | undefined> = proce
     reviewDiffPath: env.CODEFLOW_REVIEW_DIFF || join(import.meta.dir, "../bin/review-diff.ts"),
     builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"), effort: env.CODEFLOW_EFFORT || "high",
     pollMs: Number(env.CODEFLOW_POLL_MS) || 5000, reconcileMs: Number(env.CODEFLOW_RECONCILE_MS) || 60_000,
-    taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 1_800_000, maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
+    taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 3_600_000, maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
+    reviewMaxKb: Number(env.CODEFLOW_REVIEW_MAX_KB) || 400,
     telegramToken: env.CODEFLOW_TELEGRAM_TOKEN, telegramChatId: env.CODEFLOW_TELEGRAM_CHAT_ID,
   };
 }
@@ -67,12 +68,10 @@ export function buildSpecText(task: Task, ancestors: Task[] = [], maxChars?: num
 
 export function buildAgentPrompt(task: Task, ancestors: Task[] = []): string {
   return [
-    buildSpecText(task, ancestors),
-    "", "Constraints:",
-    "- Read AGENTS.md (and STRATEGY.md / DESIGN-LANGUAGE.md if present) before editing.",
+    buildSpecText(task, ancestors), "",
+    "Constraints:\n- Read AGENTS.md (and STRATEGY.md / DESIGN-LANGUAGE.md if present) before editing.",
     "- Implement cleanly and minimally on the current git branch; add focused tests covering all acceptance criteria.",
-    "- Do NOT run git push or open a PR; the runner handles commit, review, push, and PR creation.",
-    "- No AI attribution in code or comments.",
+    "- Do NOT run git push or open a PR; the runner handles commit, review, push, and PR creation. No AI attribution.",
   ].join("\n");
 }
 
@@ -82,13 +81,12 @@ export function buildPrBody(opts: {
 }): string {
   const out = [
     `## Summary`, opts.task.prompt.trim() ? opts.task.prompt.trim().slice(0, 600) : opts.task.title, "",
-    `## Verification`, `- Task ID: \`${opts.task.id}\``,
-    `- Tests (\`${opts.testCmd ?? "none"}\`): ${opts.testPassed ? "PASS" : "FAIL"}`,
+    `## Verification`, `- Task ID: \`${opts.task.id}\``, `- Tests (\`${opts.testCmd ?? "none"}\`): ${opts.testPassed ? "PASS" : "FAIL"}`,
     `- Cross-model review: ${opts.reviewStatus}`,
+    ...(opts.nonTestLines !== undefined ? [`- Non-test LOC: ${opts.nonTestLines}`] : []),
+    ...(opts.riskyFiles?.length ? [`- Risk paths: ${opts.riskyFiles.join(", ")}`] : []),
+    ...(opts.reviewSummary ? ["", "## Review Notes", opts.reviewSummary.slice(0, 800)] : []),
   ];
-  if (opts.nonTestLines !== undefined) out.push(`- Non-test LOC: ${opts.nonTestLines}`);
-  if (opts.riskyFiles?.length) out.push(`- Risk paths: ${opts.riskyFiles.join(", ")}`);
-  if (opts.reviewSummary) out.push("", "## Review Notes", opts.reviewSummary.slice(0, 800));
   const full = out.join("\n");
   return full.split(/\s+/).length > 290 ? full.slice(0, 1800) : full;
 }
@@ -105,49 +103,68 @@ const runQuick = (cmd: string[], cwd: string) => {
   return { code: r.exitCode, stdout: r.stdout.toString().trim(), stderr: r.stderr.toString().trim() };
 };
 
-export interface SpawnResult { code: number; stdout: string; stderr: string; timedOut?: boolean; cancelled?: boolean }
+export function formatClaudeStreamLine(line: string): { text: string | null; costUsd?: number } {
+  if (!line.trim().startsWith("{")) return { text: line.trim() || null };
+  try {
+    const ev = JSON.parse(line) as { type?: string; total_cost_usd?: number; num_turns?: number; message?: { content?: Array<{ type?: string; name?: string; text?: string; input?: Record<string, unknown> }> } };
+    if (ev.type === "assistant" && Array.isArray(ev.message?.content)) {
+      const parts = ev.message.content.map((c) => c.type === "tool_use"
+        ? `[claude] ${c.name}${(() => { const a = String(c.input?.file_path ?? c.input?.command ?? c.input?.pattern ?? c.input?.path ?? "").replace(/\s+/g, " ").slice(0, 90); return a ? `: ${a}` : ""; })()}`
+        : (c.type === "text" && c.text?.trim() ? `[claude] ${c.text.trim().replace(/\s+/g, " ").slice(0, 140)}` : "")).filter(Boolean);
+      return { text: parts.length ? parts.join("\n") : null };
+    }
+    if (ev.type === "result") {
+      const cost = typeof ev.total_cost_usd === "number" ? ev.total_cost_usd : undefined;
+      return { text: `[claude] finished (${ev.num_turns ?? "?"} turns${cost !== undefined ? `, $${cost.toFixed(2)}` : ""})`, costUsd: cost };
+    }
+    return { text: null };
+  } catch { return { text: line.trim().slice(0, 200) || null }; }
+}
+
+export interface SpawnResult { code: number; stdout: string; stderr: string; timedOut?: boolean; cancelled?: boolean; costUsd?: number }
 
 export async function runLogged(opts: {
   cmd: string[]; cwd: string; logPath: string; timeoutMs: number;
-  stdinText?: string; env?: Record<string, string | undefined>; checkCancel?: () => boolean;
+  stdinText?: string; env?: Record<string, string | undefined>; checkCancel?: () => boolean; claudeStream?: boolean;
 }): Promise<SpawnResult> {
   if (opts.checkCancel?.()) return { code: -1, stdout: "", stderr: "", cancelled: true };
   const useSetsid = process.platform === "linux" && existsSync("/usr/bin/setsid");
   const proc = Bun.spawn(useSetsid ? ["/usr/bin/setsid", ...opts.cmd] : opts.cmd, {
     cwd: opts.cwd, env: { ...process.env, ...opts.env },
-    stdin: opts.stdinText !== undefined ? new TextEncoder().encode(opts.stdinText) : "ignore",
-    stdout: "pipe", stderr: "pipe",
+    stdin: opts.stdinText !== undefined ? new TextEncoder().encode(opts.stdinText) : "ignore", stdout: "pipe", stderr: "pipe",
   });
-  let stdout = "", stderr = "", timedOut = false, cancelled = false;
+  let stdout = "", stderr = "", timedOut = false, cancelled = false, costUsd: number | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const killGroup = (sig: NodeJS.Signals) => {
-    if (useSetsid) { try { process.kill(-proc.pid, sig); } catch {} }
-    try { proc.kill(sig); } catch {}
+  const killGroup = (sig: NodeJS.Signals) => { if (useSetsid) { try { process.kill(-proc.pid, sig); } catch {} } try { proc.kill(sig); } catch {} };
+  const emitLine = (ln: string) => {
+    const r = formatClaudeStreamLine(ln);
+    if (r.costUsd !== undefined) costUsd = r.costUsd;
+    if (r.text) logLine(opts.logPath, r.text);
   };
   const drain = async (stream: ReadableStream<Uint8Array> | null, isErr: boolean) => {
     if (!stream) return;
-    const dec = new TextDecoder();
+    const dec = new TextDecoder(); let buf = "";
     for await (const chunk of stream) {
       const text = dec.decode(chunk, { stream: true });
-      if (isErr) stderr += text; else stdout += text;
-      appendFileSync(opts.logPath, text);
+      if (isErr) { stderr += text; appendFileSync(opts.logPath, text); continue; }
+      if (!opts.claudeStream) { stdout += text; appendFileSync(opts.logPath, text); continue; }
+      buf += text;
+      for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) { emitLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
     }
+    if (!isErr && opts.claudeStream && buf.trim()) emitLine(buf);
   };
   const terminate = (reason: "timeout" | "cancel") => {
     if (timedOut || cancelled) return;
     if (reason === "timeout") timedOut = true; else cancelled = true;
     logLine(opts.logPath, `Terminating subprocess (${reason})...`);
-    killGroup("SIGTERM");
-    killTimer = setTimeout(() => killGroup("SIGKILL"), 5000);
+    killGroup("SIGTERM"); killTimer = setTimeout(() => killGroup("SIGKILL"), 5000);
   };
   const timeoutTimer = setTimeout(() => terminate("timeout"), opts.timeoutMs);
   const cancelTimer = opts.checkCancel ? setInterval(() => { if (opts.checkCancel!()) terminate("cancel"); }, 1000) : undefined;
   const [code] = await Promise.all([proc.exited, drain(proc.stdout, false), drain(proc.stderr, true)]);
-  clearTimeout(timeoutTimer);
-  if (cancelTimer) clearInterval(cancelTimer);
-  if (killTimer) clearTimeout(killTimer);
+  clearTimeout(timeoutTimer); if (cancelTimer) clearInterval(cancelTimer); if (killTimer) clearTimeout(killTimer);
   if (!cancelled && opts.checkCancel?.()) cancelled = true;
-  return { code, stdout, stderr, timedOut, cancelled };
+  return { code, stdout, stderr, timedOut, cancelled, costUsd };
 }
 
 async function notifyTelegram(cfg: WorkerConfig, text: string) {
@@ -157,7 +174,7 @@ async function notifyTelegram(cfg: WorkerConfig, text: string) {
 
 function defaultAgentCmd(cfg: WorkerConfig, cwd: string): string[] {
   if (cfg.builder === "codex") return ["codex", "exec", "--full-auto", "-C", cwd, "-c", `model="${cfg.model}"`, "-c", `model_reasoning_effort="${cfg.effort}"`, "-"];
-  return ["claude", "-p", "--dangerously-skip-permissions", ...(cfg.model ? ["--model", cfg.model] : []), ...(cfg.effort ? ["--effort", cfg.effort] : [])];
+  return ["claude", "-p", "--dangerously-skip-permissions", "--verbose", "--output-format", "stream-json", ...(cfg.model ? ["--model", cfg.model] : []), ...(cfg.effort ? ["--effort", cfg.effort] : [])];
 }
 
 export async function runTask(
@@ -184,44 +201,49 @@ export async function runTask(
     store.updateTask(task.id, status ? { status, step } : { step });
     return true;
   };
-  const runAgent = (prompt: string) => runLogged({
-    cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree),
-    cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
-  });
+  let totalCost = 0;
+  const runAgent = async (prompt: string) => {
+    const r = await runLogged({
+      cmd: opts?.agentCmd ? opts.agentCmd(worktree) : defaultAgentCmd(cfg, worktree),
+      cwd: worktree, logPath, timeoutMs: cfg.taskTimeoutMs, stdinText: prompt, env: { CODEFLOW_BUILDER: cfg.builder },
+      checkCancel, claudeStream: !opts?.agentCmd && cfg.builder === "claude",
+    });
+    if (r.costUsd !== undefined) totalCost += r.costUsd;
+    return r;
+  };
 
   store.updateTask(task.id, { status: "running", step: "prepare", branch, log_path: logPath, notes: null });
 
   // 1. Prepare mirror + fresh worktree (verify origin URL before reuse)
   if (!existsSync(repoDir)) {
     const c = await runLogged({ cmd: ["git", "clone", expectedUrl, repoDir], cwd: cfg.reposDir, logPath, timeoutMs: 300_000, checkCancel });
-    if (c.cancelled) return current();
-    if (c.code !== 0) return fail(`git clone failed (exit ${c.code})`);
+    if (c.cancelled) return current(); if (c.code !== 0) return fail(`git clone failed (exit ${c.code})`);
   } else {
     const origin = runQuick(["git", "remote", "get-url", "origin"], repoDir).stdout;
     if (origin !== expectedUrl) return fail(`Checkout origin mismatch: expected '${expectedUrl}', found '${origin}'`);
   }
   const fetchRes = await runLogged({ cmd: ["git", "fetch", "origin", "--prune"], cwd: repoDir, logPath, timeoutMs: 120_000, checkCancel });
-  if (fetchRes.cancelled) return current();
-  if (fetchRes.code !== 0) return fail(`git fetch failed (exit ${fetchRes.code})`);
-
+  if (fetchRes.cancelled) return current(); if (fetchRes.code !== 0) return fail(`git fetch failed (exit ${fetchRes.code})`);
   const baseRef = runQuick(["git", "rev-parse", "--verify", "--quiet", "origin/main"], repoDir).code === 0 ? "origin/main" : "origin/master";
-  runQuick(["git", "worktree", "remove", "--force", worktree], repoDir);
-  runQuick(["git", "worktree", "prune"], repoDir);
+  runQuick(["git", "worktree", "remove", "--force", worktree], repoDir); runQuick(["git", "worktree", "prune"], repoDir);
   const wtRes = await runLogged({ cmd: ["git", "worktree", "add", "-B", branch, worktree, baseRef], cwd: repoDir, logPath, timeoutMs: 60_000, checkCancel });
-  if (wtRes.cancelled) return current();
-  if (wtRes.code !== 0) return fail(`git worktree add failed (exit ${wtRes.code})`);
+  if (wtRes.cancelled) return current(); if (wtRes.code !== 0) return fail(`git worktree add failed (exit ${wtRes.code})`);
 
-  // 2. Build turn
+  // 2. Build turn (salvage on timeout if worktree already has changes)
   if (!setStep("build")) return current();
-  const ancestors = getAncestors(store, task);
-  const reviewSpecText = buildSpecText(task, ancestors, 15_500);
+  const ancestors = getAncestors(store, task), reviewSpecText = buildSpecText(task, ancestors, 15_500);
   logLine(logPath, `Spawning ${cfg.builder} (${cfg.model}/${cfg.effort})...`);
   const buildRes = await runAgent(buildAgentPrompt(task, ancestors));
   if (buildRes.cancelled) return current();
-  if (buildRes.timedOut) return fail(`Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m`);
-  if (buildRes.code !== 0) return fail(`Builder exited ${buildRes.code}`);
+  let salvagedTimeout = false;
+  if (buildRes.timedOut) {
+    const hasWork = Boolean(runQuick(["git", "status", "--porcelain"], worktree).stdout) || Number(runQuick(["git", "rev-list", "--count", `${baseRef}..HEAD`], worktree).stdout || "0") > 0;
+    if (!hasWork) return fail(`Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m`);
+    logLine(logPath, `Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m with changes — checking tests to salvage...`);
+    salvagedTimeout = true;
+  } else if (buildRes.code !== 0) return fail(`Builder exited ${buildRes.code}`);
 
-  // 3. Test (with max 1 targeted fix turn)
+  // 3. Test (with max 1 targeted fix turn, skipped if salvaging from timeout)
   if (!setStep("test")) return current();
   const testCmd = detectTestCmd(worktree);
   const runTests = async () => testCmd
@@ -230,13 +252,12 @@ export async function runTask(
   let testRes = await runTests();
   if (testRes.cancelled) return current();
   if (testRes.code !== 0) {
+    if (salvagedTimeout) return fail(`Builder timed out after ${Math.round(cfg.taskTimeoutMs / 60_000)}m and salvaged worktree failed tests (exit ${testRes.code})`);
     logLine(logPath, "Tests failed — running 1 targeted fix turn...");
     const fixRes = await runAgent(`Tests failed for \`${testCmd}\`. Fix failures cleanly without weakening assertions.\n\nOutput:\n${`${testRes.stdout}\n${testRes.stderr}`.slice(-4000)}`);
-    if (fixRes.cancelled) return current();
-    if (fixRes.code !== 0) return fail(`Test fix turn failed (exit ${fixRes.code})`);
+    if (fixRes.cancelled) return current(); if (fixRes.code !== 0) return fail(`Test fix turn failed (exit ${fixRes.code})`);
     testRes = await runTests();
-    if (testRes.cancelled) return current();
-    if (testRes.code !== 0) return fail(`Tests still failing after fix turn (exit ${testRes.code})`);
+    if (testRes.cancelled) return current(); if (testRes.code !== 0) return fail(`Tests still failing after fix turn (exit ${testRes.code})`);
   }
 
   const commitAll = (msg: string): string | null => {
@@ -259,19 +280,16 @@ export async function runTask(
   let check: { status?: string; reason?: string; riskyFiles?: string[]; nonTestLines?: number } | null = null;
   if (checkRes.code === 0) { try { check = JSON.parse(checkRes.stdout); } catch {} }
   if (!check || (check.status !== "SKIPPED" && check.status !== "REQUIRED")) {
-    reviewStatus = `ERROR (review-diff check failed: exit ${checkRes.code})`;
-    reviewSummary = checkRes.stderr.slice(-600);
-    reviewBlocked = true;
+    reviewStatus = `ERROR (review-diff check failed: exit ${checkRes.code})`; reviewSummary = checkRes.stderr.slice(-600); reviewBlocked = true;
   } else {
-    riskyFiles = check.riskyFiles ?? [];
-    nonTestLines = check.nonTestLines;
+    riskyFiles = check.riskyFiles ?? []; nonTestLines = check.nonTestLines;
     if (check.status === "SKIPPED") { reviewStatus = `SKIPPED (${check.reason ?? "below-threshold"})`; }
     else {
       if (!setStep("review", "reviewing")) return current();
       const specDir = mkdtempSync(join(tmpdir(), "cf-spec-")), specFile = join(specDir, "spec.md");
       writeFileSync(specFile, reviewSpecText, { mode: 0o600, flag: "wx" });
       const runReview = () => runLogged({
-        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--cwd", worktree],
+        cmd: ["bun", cfg.reviewDiffPath, "--base", baseRef, "--reviewer", reviewer, "--spec", specFile, "--max-kb", String(cfg.reviewMaxKb), "--cwd", worktree],
         cwd: worktree, logPath, timeoutMs: 900_000, env: { CODEFLOW_BUILDER: cfg.builder }, checkCancel,
       });
       try {
@@ -283,12 +301,9 @@ export async function runTask(
           const fixRes = await runAgent(`Address all [CRITICAL] findings from the review below, keeping diff minimal.\n\n${rev.stdout.slice(-6000)}`);
           if (fixRes.cancelled) return current();
           const retest = await runTests();
-          if (retest.cancelled) return current();
-          if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
-          const fixCmErr = commitAll(`fix: address ${reviewer} review findings`);
-          if (fixCmErr) return fail(fixCmErr);
-          rev = await runReview();
-          if (rev.cancelled) return current();
+          if (retest.cancelled) return current(); if (retest.code !== 0) return fail(`Tests broke after review fix turn (exit ${retest.code})`);
+          const fixCmErr = commitAll(`fix: address ${reviewer} review findings`); if (fixCmErr) return fail(fixCmErr);
+          rev = await runReview(); if (rev.cancelled) return current();
           reviewSummary = rev.stdout.slice(-1200);
           if (rev.code === 0) reviewStatus = `PASS after 1 fix round (${reviewer})`;
           else { reviewStatus = `BLOCKED after 1 fix round (${reviewer})`; reviewBlocked = true; }
@@ -304,38 +319,32 @@ export async function runTask(
   let prUrl = "";
   if (!opts?.dryPublish) {
     const pushRes = await runLogged({ cmd: ["git", "push", "-u", "origin", branch, "--force-with-lease"], cwd: worktree, logPath, timeoutMs: 120_000, checkCancel });
-    if (pushRes.cancelled) return current();
-    if (pushRes.code !== 0) return fail(`git push failed (exit ${pushRes.code})`);
+    if (pushRes.cancelled) return current(); if (pushRes.code !== 0) return fail(`git push failed (exit ${pushRes.code})`);
     if (checkCancel()) return current();
     const existing = runQuick(["gh", "pr", "view", branch, "--json", "url,number,state,isDraft"], worktree);
     let reused = false;
     if (existing.code === 0 && existing.stdout) {
       const { url, number, state, isDraft } = JSON.parse(existing.stdout) as { url: string; number: number; state: string; isDraft: boolean };
       if (state === "OPEN") {
-        reused = true;
-        prUrl = url;
+        reused = true; prUrl = url;
         if (SLUG_RE.test(task.repo)) runQuick(["gh", "api", "-X", "PATCH", `repos/${task.repo}/pulls/${number}`, "-f", `title=${task.title}`, "-f", `body=${prBody}`], worktree);
-        if (reviewBlocked && !isDraft) {
-          if (runQuick(["gh", "pr", "ready", "--undo", prUrl], worktree).code !== 0) return fail("Failed to convert PR to draft", "blocked", prUrl);
-        } else if (!reviewBlocked && isDraft) {
-          if (runQuick(["gh", "pr", "ready", prUrl], worktree).code !== 0) return fail("Failed to mark draft PR ready", "blocked", prUrl);
-        }
+        if (reviewBlocked && !isDraft && runQuick(["gh", "pr", "ready", "--undo", prUrl], worktree).code !== 0) return fail("Failed to convert PR to draft", "blocked", prUrl);
+        if (!reviewBlocked && isDraft && runQuick(["gh", "pr", "ready", prUrl], worktree).code !== 0) return fail("Failed to mark draft PR ready", "blocked", prUrl);
       }
     }
     if (!reused) {
-      const prArgs = ["gh", "pr", "create", "--head", branch, "--title", task.title, "--body", prBody, ...(reviewBlocked ? ["--draft"] : [])];
-      const prRes = await runLogged({ cmd: prArgs, cwd: worktree, logPath, timeoutMs: 60_000, checkCancel });
-      if (prRes.cancelled) return current();
-      if (prRes.code !== 0) return fail(`gh pr create failed: ${prRes.stderr.slice(0, 200)}`);
+      const prRes = await runLogged({ cmd: ["gh", "pr", "create", "--head", branch, "--title", task.title, "--body", prBody, ...(reviewBlocked ? ["--draft"] : [])], cwd: worktree, logPath, timeoutMs: 60_000, checkCancel });
+      if (prRes.cancelled) return current(); if (prRes.code !== 0) return fail(`gh pr create failed: ${prRes.stderr.slice(0, 200)}`);
       prUrl = prRes.stdout.trim().split("\n").pop()?.trim() || "";
     }
   }
 
   if (checkCancel()) return current();
-  if (reviewBlocked) return fail(`Unresolved review findings (${reviewStatus})`, "blocked", prUrl);
-  const doneTask = store.updateTask(task.id, { status: "pr_open", step: null, pr_url: prUrl || null, branch, duration_ms: Date.now() - started, notes: reviewStatus });
+  const finalNotes = salvagedTimeout ? `${reviewStatus} (salvaged after timeout)` : reviewStatus;
+  if (reviewBlocked) return fail(`Unresolved review findings (${finalNotes})`, "blocked", prUrl);
+  const doneTask = store.updateTask(task.id, { status: "pr_open", step: null, pr_url: prUrl || null, branch, duration_ms: Date.now() - started, cost_usd: totalCost || null, notes: finalNotes });
   logLine(logPath, `PR OPEN: ${prUrl || "(dryPublish)"}`);
-  await notifyTelegram(cfg, `codeflow [PR ready] ${task.repo} — ${task.title}\n${reviewStatus}\n${prUrl}`);
+  await notifyTelegram(cfg, `codeflow [PR ready] ${task.repo} — ${task.title}\n${finalNotes}\n${prUrl}`);
   return doneTask;
 }
 
@@ -343,8 +352,7 @@ async function runAsyncBounded(cmd: string[], cwd: string, timeoutMs = 15_000) {
   const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
   const t = setTimeout(() => { try { proc.kill("SIGTERM"); } catch {} }, timeoutMs);
   const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-  clearTimeout(t);
-  return { code, stdout: stdout.trim() };
+  clearTimeout(t); return { code, stdout: stdout.trim() };
 }
 
 export async function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
@@ -365,16 +373,13 @@ export async function reconcileOpenPrs(store: TaskStore, cfg: WorkerConfig) {
 }
 
 export function recoverInterrupted(store: TaskStore) {
-  for (const t of flattenTree(store.getTree())) {
-    if (t.status === "running" || t.status === "reviewing") store.updateTask(t.id, { status: "failed", step: null, notes: "Interrupted by worker restart" });
-  }
+  for (const t of flattenTree(store.getTree())) if (t.status === "running" || t.status === "reviewing") store.updateTask(t.id, { status: "failed", step: null, notes: "Interrupted by worker restart" });
 }
 
 async function main() {
   const cfg = loadWorkerConfig();
   mkdirSync(cfg.reposDir, { recursive: true }); mkdirSync(cfg.worktreesDir, { recursive: true }); mkdirSync(cfg.logsDir, { recursive: true });
-  const store = new SqliteTaskStore();
-  recoverInterrupted(store);
+  const store = new SqliteTaskStore(); recoverInterrupted(store);
   console.log(`codeflow worker started (builder=${cfg.builder}, model=${cfg.model}, maxConcurrent=${cfg.maxConcurrent})`);
   const activeRepos = new Set<string>();
   const tick = () => {
@@ -383,9 +388,7 @@ async function main() {
       if (activeRepos.size >= cfg.maxConcurrent) break;
       if (activeRepos.has(task.repo)) continue;
       activeRepos.add(task.repo);
-      runTask(store, task, cfg)
-        .catch((err) => { try { store.updateTask(task.id, { status: "failed", step: null, notes: String(err).slice(0, 300) }); } catch {} })
-        .finally(() => activeRepos.delete(task.repo));
+      runTask(store, task, cfg).catch((err) => { try { store.updateTask(task.id, { status: "failed", step: null, notes: String(err).slice(0, 300) }); } catch {} }).finally(() => activeRepos.delete(task.repo));
     }
   };
   let reconciling = false;
