@@ -56,12 +56,20 @@ describe("parseVerdict", () => {
 });
 
 describe("resolveReviewer", () => {
-  test("enforces opposite-family selection and fails closed when ambiguous", () => {
+  test("enforces opposite-family selection, Antigravity detection, precedence, and fails closed when ambiguous", () => {
     expect(resolveReviewer("codex", {})).toBe("codex");
     expect(resolveReviewer("claude", {})).toBe("claude");
     expect(resolveReviewer(undefined, { CLAUDECODE: "1" })).toBe("codex");
     expect(resolveReviewer(undefined, { CODEX_THREAD_ID: "abc" })).toBe("claude");
     expect(resolveReviewer(undefined, { CODEFLOW_BUILDER: "codex" })).toBe("claude");
+    expect(resolveReviewer(undefined, { CODEFLOW_BUILDER: "antigravity" })).toBe("codex");
+    expect(resolveReviewer(undefined, { ANTIGRAVITY_AGENT: "1" })).toBe("codex");
+    expect(resolveReviewer(undefined, { ANTIGRAVITY_CONVERSATION_ID: "conv-123" })).toBe("codex");
+    // Precedence: explicit > CODEFLOW_BUILDER > CLAUDECODE > CODEX_* > ANTIGRAVITY_*
+    expect(resolveReviewer("claude", { ANTIGRAVITY_AGENT: "1" })).toBe("claude");
+    expect(resolveReviewer(undefined, { CODEFLOW_BUILDER: "codex", ANTIGRAVITY_AGENT: "1" })).toBe("claude");
+    expect(resolveReviewer(undefined, { CODEX_THREAD_ID: "abc", ANTIGRAVITY_AGENT: "1" })).toBe("claude");
+    expect(resolveReviewer(undefined, { CLAUDECODE: "1", CODEX_THREAD_ID: "abc", ANTIGRAVITY_AGENT: "1" })).toBe("codex");
     expect(() => resolveReviewer(undefined, {})).toThrow();
     expect(() => resolveReviewer("invalid", {})).toThrow();
   });

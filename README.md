@@ -36,8 +36,8 @@ cd codeflow
 
 `install.sh` links:
 - `~/.local/bin/review-diff` and `~/.local/bin/cf`
-- Skills (`grill`, `review`, `verify`) into `~/.{agents,claude,codex}/skills/`
-- Global coding standards rule into `~/.claude/rules/codeflow-standards.md`
+- Skills (`grill`, `review`, `verify`) into `~/.{agents,claude,codex}/skills/` and `~/.gemini/config/skills/`
+- Global coding standards rule into `~/.claude/rules/codeflow-standards.md`, `~/.gemini/config/rules/codeflow-standards.md`, and a fenced managed block in `~/.codex/AGENTS.md`
 
 ### Interactive Commands
 
