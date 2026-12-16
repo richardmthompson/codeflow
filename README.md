@@ -12,7 +12,7 @@ Minimal, standalone coding workflow, cross-model diff reviewer, and always-on VP
 | VPS worker daemon | `runner/worker.ts` | ≤ 400 | Deterministic worktree → agent → test → `review-diff` → PR lifecycle |
 | Viewable Queue UI & API | `runner/ui.ts` | ≤ 250 | Tailscale-only "Whose turn is it?" web queue + live SSE logs + JSON API |
 | Queue CLI | `runner/cli.ts` | ≤ 200 | `cf add`, `cf split`, `cf dep`, `cf ready`, `cf tree`, `cf status`, `cf retry`, `cf cancel` |
-| External CI gate | `workflows/codeflow-gate.yml` | ≤ 80 | GitHub Actions fast test + deterministic `high-risk` PR labeler |
+| External CI gate | `workflows/codeflow-gate.yml` | ≤ 165 | GitHub Actions fast test, `high-risk` PR labeler, and isolated Tier 1 auto-merge job |
 
 ## Core Principles
 
@@ -115,7 +115,7 @@ on:
   pull_request:
     branches: [main]
 permissions:
-  contents: read
+  contents: write
   issues: write
   pull-requests: write
 jobs:
@@ -123,6 +123,7 @@ jobs:
     uses: richardmthompson/codeflow/.github/workflows/codeflow-gate.yml@main
     with:
       runs_on: self-hosted # or ubuntu-latest
+      auto_merge: "false"  # set "true" only on Tier 1 internal repos
 ```
 
 Then enable GitHub branch protection on `main` requiring PRs and the `codeflow-gate` status check. On public repos with a self-hosted runner, require maintainer approval for all external fork PRs.

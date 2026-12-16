@@ -31,5 +31,7 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
   1. **Deviations from plan / review catches** (if any)
   2. **How it was verified & anything left unverified**
 - Do **not** write separate implementation walkthrough files.
+- **Tier 1 auto-merge** (`VOX`, `vox-canvas`, `birdie`, `codeflow`): merges on green `codeflow-gate` when not `high-risk`, no `hold`/`do-not-merge` label, and `review-diff: PASS` is in the PR body for ≥ 60 non-test LOC.
+- **Tier 2 (`vox-orchestrator`) / Tier 3 (Richard):** `high-risk` PRs, deploys (`arlabs-tech`, `salesbot`), workflows/rules/deps/security, or strategy/prose.
 - Never include AI attribution trailers in commits or PRs.
 - For unattended background runs on the VPS runner, enqueue tasks via `cf add` / `cf plan` (or `POST /api/tasks` / `POST /api/plan` on `CODEFLOW_API_URL`, default `http://100.111.237.75:8780`); check progress with `cf status`.
