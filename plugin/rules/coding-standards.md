@@ -1,8 +1,15 @@
 ---
 trigger: glob
-globs: "**/*.ts, **/*.tsx, **/*.js, **/*.jsx, **/*.mjs, **/*.cjs, **/*.py, **/*.kt, **/*.kts, **/*.swift, **/*.java, **/*.go, **/*.rs, **/*.sh, **/*.sql, **/*.vue, **/*.svelte, **/*.css, **/*.html"
+globs: "**/*.ts, **/*.tsx, **/*.js, **/*.jsx, **/*.mjs, **/*.cjs, **/*.py, **/*.kt, **/*.kts, **/*.swift, **/*.java, **/*.go, **/*.rs, **/*.sh, **/*.sql, **/*.vue, **/*.svelte, **/*.css, **/*.html, .github/workflows/**, **/package.json, **/pyproject.toml, **/Cargo.toml, **/go.mod, .agents/rules/**, .claude/rules/**"
 paths:
   - "**/*.{ts,tsx,js,jsx,mjs,cjs,py,kt,kts,swift,java,go,rs,sh,sql,vue,svelte,css,html}"
+  - ".github/workflows/**"
+  - "**/package.json"
+  - "**/pyproject.toml"
+  - "**/Cargo.toml"
+  - "**/go.mod"
+  - ".agents/rules/**"
+  - ".claude/rules/**"
 ---
 
 # Codeflow Coding Standards

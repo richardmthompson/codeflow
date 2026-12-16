@@ -22,9 +22,11 @@ describe("install.sh three-harness user-scope setup", () => {
     const home = mkdtempSync(join(tmpdir(), "cf-install-"));
     try {
       const rulesText = readFileSync(RULES_SRC, "utf8").trimEnd();
-      // Scope global coding standards to code files (Antigravity `trigger: glob` + Claude Code `paths:`)
-      // so non-coding seats do not pay coding-rule tokens at boot.
+      // Scope global coding standards to code + governed CI/deps/rules files
+      // (Antigravity `trigger: glob` + Claude Code `paths:`) so non-coding seats stay lean at boot.
       expect(rulesText.startsWith("---\ntrigger: glob\nglobs: ")).toBe(true);
+      expect(rulesText).toContain(".github/workflows/**");
+      expect(rulesText).toContain(".agents/rules/**");
       expect(rulesText).toContain("\npaths:\n");
       const rulesBody = rulesText.replace(/^---\n[\s\S]*?\n---\n+/, "");
       const first = runInstall(home);
