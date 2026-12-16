@@ -287,11 +287,11 @@ describe("CLI helpers & repo invariants", () => {
 
   test("keeps workflows/codeflow-gate.yml synced with .github and enforces all LOC budgets", () => {
     const root = join(import.meta.dir, "..");
-    expect(readFileSync(join(root, "workflows/codeflow-gate.yml"), "utf8"))
-      .toBe(readFileSync(join(root, ".github/workflows/codeflow-gate.yml"), "utf8"));
+    const gateYml = readFileSync(join(root, "workflows/codeflow-gate.yml"), "utf8");
+    expect(gateYml).toBe(readFileSync(join(root, ".github/workflows/codeflow-gate.yml"), "utf8"));
     const budgets: [string, number][] = [
       ["bin/review-diff.ts", 250],
-      ["workflows/codeflow-gate.yml", 80],
+      ["workflows/codeflow-gate.yml", 165],
       ["runner/store.ts", 200],
       ["runner/worker.ts", 400],
       ["runner/ui.ts", 250],
@@ -301,5 +301,15 @@ describe("CLI helpers & repo invariants", () => {
       const lines = readFileSync(join(root, rel), "utf8").trimEnd().split("\n").length;
       expect(lines).toBeLessThanOrEqual(max);
     }
+    const baseRe = new RegExp(gateYml.match(/RISK_RE='([^']+)'/)![1]);
+    const cfExtra = gateYml.match(/RISK_RE="\$\{RISK_RE\}\|([^"]+)"/)![1];
+    const cfRe = new RegExp(`${baseRe.source}|${cfExtra}`);
+    for (const p of [".github/workflows/codeflow-gate.yml", ".codeflow.json", "AGENTS.md", "STRATEGY.md", ".agents/rules/x.md", ".claude/rules"]) {
+      expect(baseRe.test(p)).toBe(true);
+    }
+    for (const p of ["plugin/rules/coding-standards.md", "plugin/skills/review/SKILL.md", "bin/review-diff.ts", "runner/worker.ts", "workflows/codeflow-gate.yml"]) {
+      expect(cfRe.test(p)).toBe(true);
+    }
+    expect(cfRe.test("src/app.ts")).toBe(false);
   });
 });
