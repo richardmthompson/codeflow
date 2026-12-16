@@ -1,3 +1,7 @@
+---
+trigger: always_on
+---
+
 # Codeflow Coding Standards
 
 Apply proportionally. The goal is better code than a bare unprompted model—not ceremony.

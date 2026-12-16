@@ -22,20 +22,25 @@ describe("install.sh three-harness user-scope setup", () => {
     const home = mkdtempSync(join(tmpdir(), "cf-install-"));
     try {
       const rulesText = readFileSync(RULES_SRC, "utf8").trimEnd();
+      // Antigravity requires `trigger: always_on` frontmatter on modular rules under rules/
+      expect(rulesText.startsWith("---\ntrigger: always_on\n---\n")).toBe(true);
+      const rulesBody = rulesText.replace(/^---\n[\s\S]*?\n---\n+/, "");
       const first = runInstall(home);
       expect(first.code).toBe(0);
 
-      // Claude Code & Antigravity rule symlinks
+      // Claude Code & Antigravity rule and skill symlinks
       expect(readlinkSync(join(home, ".claude/rules/codeflow-standards.md"))).toBe(RULES_SRC);
       expect(readlinkSync(join(home, ".gemini/config/rules/codeflow-standards.md"))).toBe(RULES_SRC);
       expect(readlinkSync(join(home, ".local/bin/review-diff"))).toBe(join(REPO_ROOT, "bin/review-diff.ts"));
       expect(readlinkSync(join(home, ".agents/skills/review"))).toBe(join(REPO_ROOT, "plugin/skills/review"));
+      expect(readlinkSync(join(home, ".gemini/config/skills/review"))).toBe(join(REPO_ROOT, "plugin/skills/review"));
 
-      // Codex fenced managed section
+      // Codex fenced managed section (frontmatter stripped cleanly)
       const codexAgents = join(home, ".codex/AGENTS.md");
       const firstContent = readFileSync(codexAgents, "utf8");
       expect(firstContent).toContain("<!-- codeflow:start -->");
-      expect(firstContent).toContain(rulesText);
+      expect(firstContent).toContain(rulesBody);
+      expect(firstContent).not.toContain("trigger: always_on");
       expect(firstContent).toContain("<!-- codeflow:end -->");
 
       // Idempotent re-run produces identical output
@@ -46,6 +51,7 @@ describe("install.sh three-harness user-scope setup", () => {
       expect(runInstall(home, ["--uninstall"]).code).toBe(0);
       expect(existsSync(join(home, ".claude/rules/codeflow-standards.md"))).toBe(false);
       expect(existsSync(join(home, ".gemini/config/rules/codeflow-standards.md"))).toBe(false);
+      expect(existsSync(join(home, ".gemini/config/skills/review"))).toBe(false);
       expect(existsSync(codexAgents)).toBe(false);
     } finally {
       rmSync(home, { recursive: true, force: true });

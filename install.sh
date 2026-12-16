@@ -45,7 +45,13 @@ validate_fences() {
 
 emit_fenced() {
   printf '%s\n' "$FENCE_START"
-  awk '{ print }' "$1"
+  awk '
+    NR == 1 && $0 == "---" { fm = 1; next }
+    fm && $0 == "---" { fm = 0; blank = 1; next }
+    fm { next }
+    blank && $0 == "" { blank = 0; next }
+    { blank = 0; print }
+  ' "$1"
   printf '%s\n' "$FENCE_END"
 }
 
@@ -72,19 +78,9 @@ upsert_fenced_block() {
     printf '\n' >> "$TMP_FILE"
     emit_fenced "$src" >> "$TMP_FILE"
   else
-    CODEFLOW_START="$FENCE_START" CODEFLOW_END="$FENCE_END" CODEFLOW_SRC="$src" awk '
-      BEGIN { s = ENVIRON["CODEFLOW_START"]; e = ENVIRON["CODEFLOW_END"]; src = ENVIRON["CODEFLOW_SRC"] }
-      $0 == s {
-        print s
-        while ((getline r < src) > 0) print r
-        close(src)
-        print e
-        skip = 1
-        next
-      }
-      $0 == e && skip { skip = 0; next }
-      !skip { print }
-    ' "$file" > "$TMP_FILE"
+    CODEFLOW_START="$FENCE_START" awk 'BEGIN { s = ENVIRON["CODEFLOW_START"] } $0 == s { exit } { print }' "$file" > "$TMP_FILE"
+    emit_fenced "$src" >> "$TMP_FILE"
+    CODEFLOW_END="$FENCE_END" awk 'BEGIN { e = ENVIRON["CODEFLOW_END"] } seen { print } $0 == e { seen = 1 }' "$file" >> "$TMP_FILE"
   fi
   mv "$TMP_FILE" "$file"
   TMP_FILE=""
@@ -149,6 +145,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     remove_link "${HOME}/.agents/skills/${skill}"
     remove_link "${HOME}/.claude/skills/${skill}"
     remove_link "${HOME}/.codex/skills/${skill}"
+    remove_link "${HOME}/.gemini/config/skills/${skill}"
   done
   echo "codeflow uninstalled from user scope."
   exit 0
@@ -159,6 +156,7 @@ mkdir -p "$BIN_DIR" \
   "${HOME}/.claude/skills" \
   "${HOME}/.claude/rules" \
   "${HOME}/.gemini/config/rules" \
+  "${HOME}/.gemini/config/skills" \
   "${HOME}/.codex/skills"
 
 # 1. CLI binaries
@@ -166,12 +164,13 @@ chmod +x "${REPO_ROOT}/bin/review-diff.ts" "${REPO_ROOT}/runner/cli.ts"
 install_link "${REPO_ROOT}/bin/review-diff.ts" "${BIN_DIR}/review-diff"
 install_link "${REPO_ROOT}/runner/cli.ts" "${BIN_DIR}/cf"
 
-# 2. User-scope skills (Claude Code, Codex, Antigravity via shared ~/.agents)
+# 2. User-scope skills (Claude Code, Codex, Antigravity App/CLI/IDE)
 for skill in grill review verify; do
   src="${REPO_ROOT}/plugin/skills/${skill}"
   install_link "$src" "${HOME}/.agents/skills/${skill}"
   install_link "$src" "${HOME}/.claude/skills/${skill}"
   install_link "$src" "${HOME}/.codex/skills/${skill}"
+  install_link "$src" "${HOME}/.gemini/config/skills/${skill}"
 done
 
 # 3. User-scope coding standards rule (Claude Code, Antigravity, Codex)
@@ -181,7 +180,7 @@ upsert_fenced_block "$CODEX_AGENTS" "$RULES_SRC"
 
 echo "codeflow installed at user scope:"
 echo "  CLI:    ${BIN_DIR}/review-diff, ${BIN_DIR}/cf"
-echo "  Skills: grill, review, verify -> ~/.{agents,claude,codex}/skills/"
+echo "  Skills: grill, review, verify -> ~/.{agents,claude,codex}/skills/ and ~/.gemini/config/skills/"
 echo "  Rules:  ~/.claude/rules/codeflow-standards.md, ~/.gemini/config/rules/codeflow-standards.md, ~/.codex/AGENTS.md (fenced)"
 if ! command -v review-diff >/dev/null 2>&1; then
   echo "NOTE: Add ${BIN_DIR} to your PATH to run 'review-diff' directly."
