@@ -108,13 +108,8 @@ function sanitizePublicPatch(raw: unknown): TaskPatch {
 
 function checkMutationSecurity(req: Request, needsJsonBody: boolean): Response | null {
   const origin = req.headers.get("origin"), host = req.headers.get("host");
-  if (origin) {
-    try { if (!host || new URL(origin).host !== host) return json({ error: "Cross-origin mutation rejected" }, 403); }
-    catch { return json({ error: "Invalid Origin header" }, 403); }
-  }
-  if (needsJsonBody && !(req.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) {
-    return json({ error: "Content-Type must be application/json" }, 415);
-  }
+  if (origin) { try { if (!host || new URL(origin).host !== host) return json({ error: "Cross-origin mutation rejected" }, 403); } catch { return json({ error: "Invalid Origin header" }, 403); } }
+  if (needsJsonBody && !(req.headers.get("content-type") || "").toLowerCase().startsWith("application/json")) return json({ error: "Content-Type must be application/json" }, 415);
   return null;
 }
 
@@ -126,19 +121,13 @@ header{display:flex;justify-content:space-between;align-items:center;padding:12p
 main{max-width:1160px;margin:0 auto;padding:16px 20px;display:grid;grid-template-columns:1fr 340px;gap:16px}@media(max-width:900px){main{grid-template-columns:1fr}}
 h1{font-size:16px;margin:0}h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:16px 0 8px}
 .sec-needs h2{color:var(--warn)}.sec-work h2{color:var(--acc)}.sec-done h2{color:var(--ok)}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin-bottom:8px}
-.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}.meta{font-size:12px;color:var(--mut)}
-.badge{font-size:11px;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--bd)}
-.b-pr_open{color:var(--warn);border-color:var(--warn)}.b-failed,.b-blocked{color:var(--err);border-color:var(--err)}
-.b-running,.b-reviewing{color:var(--acc);border-color:var(--acc)}.b-done{color:var(--ok);border-color:var(--ok)}
-button,input,textarea{font:inherit;color:var(--tx);background:#0d1117;border:1px solid var(--bd);border-radius:6px;padding:6px 8px}
-button{cursor:pointer;background:#21262d;font-size:12px}button:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#388bfd}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;margin-bottom:8px}.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}.meta{font-size:12px;color:var(--mut)}
+.badge{font-size:11px;padding:2px 6px;border-radius:4px;background:#21262d;border:1px solid var(--bd)}.b-pr_open{color:var(--warn);border-color:var(--warn)}.b-failed,.b-blocked{color:var(--err);border-color:var(--err)}.b-running,.b-reviewing{color:var(--acc);border-color:var(--acc)}.b-done{color:var(--ok);border-color:var(--ok)}
+button,input,textarea{font:inherit;color:var(--tx);background:#0d1117;border:1px solid var(--bd);border-radius:6px;padding:6px 8px}button{cursor:pointer;background:#21262d;font-size:12px}button:hover{border-color:var(--acc)}button.pri{background:#1f6feb;border-color:#388bfd}
 a{color:var(--acc);text-decoration:none}form{display:flex;flex-direction:column;gap:8px}textarea{min-height:80px;resize:vertical}
-#logbox{background:#010409;border:1px solid var(--bd);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;max-height:360px;overflow:auto;white-space:pre-wrap;display:none}
-.tree-node{margin-left:16px;border-left:1px solid var(--bd);padding-left:10px}
+#logbox{background:#010409;border:1px solid var(--bd);border-radius:8px;padding:10px;font:12px/1.4 ui-monospace,monospace;max-height:360px;overflow:auto;white-space:pre-wrap;display:none}.tree-node{margin-left:16px;border-left:1px solid var(--bd);padding-left:10px}
 </style></head><body>
-<header><h1>codeflow <span class="meta" id="hdr"></span></h1>
-<div class="row"><button data-ui="view" id="vbtn">Tree View</button><button data-ui="refresh">Refresh</button></div></header>
+<header><h1>codeflow <span class="meta" id="hdr"></span></h1><div class="row"><button data-ui="view" id="vbtn">Tree View</button><button data-ui="refresh">Refresh</button></div></header>
 <main><section><pre id="logbox"></pre><div id="queue"></div><div id="tree" style="display:none"></div></section>
 <aside class="card" style="align-self:start"><h2 style="margin-top:0">Enqueue Task</h2>
   <form id="addForm">
@@ -156,15 +145,20 @@ const api=(p,o)=>fetch(p,{headers:{"content-type":"application/json"},...o}).the
 const btn=(act,id,lbl,extra="")=>'<button data-act="'+act+'" data-id="'+esc(id)+'"'+extra+'>'+lbl+'</button>';
 function card(t,sec){
   const pr=safeUrl(t.pr_url),p=Number(t.priority)||100,btns=[];
-  if(pr)btns.push('<a class="badge b-pr_open" target="_blank" href="'+esc(pr)+'">Open PR ↗</a>');
+  if(pr)btns.push('<a class="badge" target="_blank" href="'+esc(pr)+'">'+(t.status==="blocked"?"View Draft PR ↗":"View PR ↗")+'</a>');
   btns.push(btn("log",t.id,"Log"));
   if(sec==="ready"){btns.push(btn("pri",t.id,"↑",' data-p="'+(p-10)+'"'));btns.push(btn("pri",t.id,"↓",' data-p="'+(p+10)+'"'));}
   if(["running","reviewing","queued"].includes(t.status))btns.push(btn("cancel",t.id,"Cancel"));
-  if(["failed","blocked"].includes(t.status))btns.push(btn("retry",t.id,"Retry"));
+  if(["failed","blocked","pr_open"].includes(t.status)){
+    if(t.branch)btns.push(btn("continue",t.id,"Continue",' class="pri"'));
+    if(t.status!=="pr_open")btns.push(btn("retry",t.id,t.branch?"Rebuild":"Retry"));
+    btns.push(btn("done",t.id,"Mark Done"));
+  }
   const deps=t.blocked_by?.length?" · waits on "+t.blocked_by.join(", "):"",step=t.step?" · step:"+t.step:"";
+  const cost=typeof t.cost_usd==="number"?" · $"+t.cost_usd.toFixed(2):"";
   return '<div class="card"><div class="row"><div><strong>'+esc(t.title)+'</strong> <span class="badge b-'+esc(t.status)+'">'+esc(t.status)+'</span>'
     +'</div><div class="row">'+btns.join("")+'</div></div><div class="meta">'+esc(t.id)+' · '+esc(t.repo)+esc(step)+esc(deps)
-    +(t.duration_ms?" · "+Math.round(t.duration_ms/1000)+"s":"")+(t.notes?" · "+esc(t.notes):"")+'</div></div>';
+    +(t.duration_ms?" · "+Math.round(t.duration_ms/1000)+"s":"")+cost+(t.notes?" · "+esc(t.notes):"")+'</div></div>';
 }
 const renderTree=ns=>ns.map(n=>'<div class="tree-node">'+card(n,"tree")+(n.children?.length?renderTree(n.children):"")+'</div>').join("");
 async function refresh(){
@@ -189,7 +183,8 @@ document.addEventListener("click",async e=>{
   const {act,id,p}=el.dataset;if(!act||!id)return;
   if(act==="log")watchLog(id);
   else if(act==="pri"){await api("/api/tasks/"+encodeURIComponent(id),{method:"PATCH",body:JSON.stringify({priority:Number(p)})});refresh();}
-  else if(act==="cancel"||act==="retry"){await api("/api/tasks/"+encodeURIComponent(id)+"/"+act,{method:"POST"});refresh();}
+  else if(act==="continue"){const note=prompt("Instructions for follow-up fix turn on existing branch (leave blank to address review findings):");if(note===null)return;await api("/api/tasks/"+encodeURIComponent(id)+"/continue",{method:"POST",body:JSON.stringify({notes:note})});refresh();}
+  else if(act==="retry"||act==="cancel"||act==="done"){if(act==="retry"&&!confirm("Rebuild from origin/main (discards unmerged branch changes)?"))return;await api("/api/tasks/"+encodeURIComponent(id)+"/"+act,{method:"POST"});refresh();}
 });
 document.getElementById("addForm").onsubmit=async e=>{
   e.preventDefault();const f=new FormData(e.target);
@@ -215,15 +210,9 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
         if (req.method === "GET" && pathname === "/api/queue") return json(buildQueueView(store));
         if (req.method === "GET" && pathname === "/api/tree") return json(store.getTree(url.searchParams.get("root") || undefined));
         if (req.method === "GET" && pathname === "/api/ready") return json(store.listReady());
-        if (req.method === "POST" && pathname === "/api/tasks") {
-          const err = checkMutationSecurity(req, true); if (err) return err;
-          return json(store.createTask(await req.json()), 201);
-        }
-        if (req.method === "POST" && pathname === "/api/plan") {
-          const err = checkMutationSecurity(req, true); if (err) return err;
-          return json(importPlan(store, await req.json()), 201);
-        }
-        const m = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(dep|cancel|retry|logs))?$/);
+        if (req.method === "POST" && pathname === "/api/tasks") { const err = checkMutationSecurity(req, true); if (err) return err; return json(store.createTask(await req.json()), 201); }
+        if (req.method === "POST" && pathname === "/api/plan") { const err = checkMutationSecurity(req, true); if (err) return err; return json(importPlan(store, await req.json()), 201); }
+        const m = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(dep|cancel|retry|continue|done|logs))?$/);
         if (m) {
           const [, id, sub] = m;
           if (!sub && req.method === "GET") {
@@ -232,9 +221,17 @@ export function createUiServer(store: TaskStore, opts?: { host?: string; port?: 
           }
           if (!sub && req.method === "PATCH") { const err = checkMutationSecurity(req, true); if (err) return err; return json(store.updateTask(id, sanitizePublicPatch(await req.json()))); }
           if (sub === "dep" && req.method === "POST") { const err = checkMutationSecurity(req, true); if (err) return err; store.addDep(id, ((await req.json()) as { blocked_by: string }).blocked_by); return json({ ok: true }); }
-          if ((sub === "cancel" || sub === "retry") && req.method === "POST") {
+          if (sub === "continue" && req.method === "POST") {
+            const err = checkMutationSecurity(req, true); if (err) return err;
+            const body = (await req.json()) as { notes?: string };
+            return json(store.updateTask(id, { status: "queued", step: "resume", notes: (body.notes || "").trim() || "Address open review findings on existing branch" }));
+          }
+          if ((sub === "cancel" || sub === "retry" || sub === "done") && req.method === "POST") {
             const err = checkMutationSecurity(req, false); if (err) return err;
-            return json(store.updateTask(id, sub === "cancel" ? { status: "blocked", step: null, notes: "Cancelled by user" } : { status: "queued", step: null, notes: null }));
+            const patch = sub === "cancel" ? { status: "blocked" as const, step: null, notes: "Cancelled by user" }
+              : sub === "done" ? { status: "done" as const, step: null, notes: "Marked done by user" }
+              : { status: "queued" as const, step: null, notes: null };
+            return json(store.updateTask(id, patch));
           }
           if (sub === "logs" && req.method === "GET") return streamTaskLogs(store, id, logsDir);
         }
