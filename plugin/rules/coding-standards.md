@@ -11,6 +11,7 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
 - Guard against monolith growth: extract clean cohesive helpers/modules instead of appending indefinitely to large files.
 - Reuse existing patterns and utilities before creating new ones.
 - Update the canonical doc wholesale on design changes instead of creating duplicate summaries or appending dated patches.
+- When fixing a race, teardown, or lifecycle bug, grep sibling consumers for the same pattern before moving on.
 - Keep test lines proportional (~1–2x changed code lines; higher only for parsers, security boundaries, or state transitions). Add golden fixtures only when existing cases cannot cover the behavior.
 
 ## 3. Prove Behavior on the Real Surface
@@ -22,10 +23,9 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
 ## 4. Branch, Cross-Model Review, and Concise PR
 - Work on a feature branch (never commit or push directly to `main`). Use a git worktree when sharing a checkout with other sessions.
 - Run `/review` (`review-diff`) before opening a PR whenever non-test diff ≥ 60 LOC or touching risky paths (auth, migrations, secrets, CI/deploy, dependencies). Cap at **1 fix round + 1 delta check**; escalate remaining disagreements to the human.
-- Keep PR descriptions **≤ 300 words** (≤ 150 words for small fixes). State only:
-  1. **What changed & why**
-  2. **Deviations from plan / review catches** (if any)
-  3. **How it was verified & anything left unverified**
+- Keep PR descriptions **≤ 300 words** (≤ 150 words for small fixes). Open with a 2-sentence plain-English brief (what changed, why, and what the owner decides), then state only:
+  1. **Deviations from plan / review catches** (if any)
+  2. **How it was verified & anything left unverified**
 - Do **not** write separate implementation walkthrough files.
 - Never include AI attribution trailers in commits or PRs.
 - For unattended background runs on the VPS runner, enqueue tasks via `cf add` / `cf plan` (or `POST /api/tasks` / `POST /api/plan` on `CODEFLOW_API_URL`, default `http://100.111.237.75:8780`); check progress with `cf status`.

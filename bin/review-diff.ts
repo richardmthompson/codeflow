@@ -77,11 +77,12 @@ export function resolveReviewer(explicit?: string, env: Record<string, string | 
     throw new Error(`Invalid --reviewer '${explicit}' (expected 'codex' or 'claude').`);
   }
   const builder = env.CODEFLOW_BUILDER?.toLowerCase();
-  if (builder === "claude") return "codex";
+  if (builder === "claude" || builder === "antigravity") return "codex";
   if (builder === "codex") return "claude";
   if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return "codex";
   if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_CI) return "claude";
-  throw new Error("Cannot infer opposite reviewer model. Pass --reviewer codex|claude or set CODEFLOW_BUILDER=claude|codex.");
+  if (env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CONVERSATION_ID) return "codex";
+  throw new Error("Cannot infer opposite reviewer model. Pass --reviewer codex|claude or set CODEFLOW_BUILDER=claude|codex|antigravity.");
 }
 
 export function parsePositiveNumber(raw: unknown, name: string, allowZero = false): number {
