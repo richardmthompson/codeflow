@@ -22,8 +22,10 @@ describe("install.sh three-harness user-scope setup", () => {
     const home = mkdtempSync(join(tmpdir(), "cf-install-"));
     try {
       const rulesText = readFileSync(RULES_SRC, "utf8").trimEnd();
-      // Antigravity requires `trigger: always_on` frontmatter on modular rules under rules/
-      expect(rulesText.startsWith("---\ntrigger: always_on\n---\n")).toBe(true);
+      // Scope global coding standards to code files (Antigravity `trigger: glob` + Claude Code `paths:`)
+      // so non-coding seats do not pay coding-rule tokens at boot.
+      expect(rulesText.startsWith("---\ntrigger: glob\nglobs: ")).toBe(true);
+      expect(rulesText).toContain("\npaths:\n");
       const rulesBody = rulesText.replace(/^---\n[\s\S]*?\n---\n+/, "");
       const first = runInstall(home);
       expect(first.code).toBe(0);
@@ -40,7 +42,8 @@ describe("install.sh three-harness user-scope setup", () => {
       const firstContent = readFileSync(codexAgents, "utf8");
       expect(firstContent).toContain("<!-- codeflow:start -->");
       expect(firstContent).toContain(rulesBody);
-      expect(firstContent).not.toContain("trigger: always_on");
+      expect(firstContent).not.toContain("trigger: glob");
+      expect(firstContent).not.toContain("paths:");
       expect(firstContent).toContain("<!-- codeflow:end -->");
 
       // Idempotent re-run produces identical output

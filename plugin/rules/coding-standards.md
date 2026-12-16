@@ -1,5 +1,8 @@
 ---
-trigger: always_on
+trigger: glob
+globs: "**/*.ts, **/*.tsx, **/*.js, **/*.jsx, **/*.mjs, **/*.cjs, **/*.py, **/*.kt, **/*.kts, **/*.swift, **/*.java, **/*.go, **/*.rs, **/*.sh, **/*.sql, **/*.vue, **/*.svelte, **/*.css, **/*.html"
+paths:
+  - "**/*.{ts,tsx,js,jsx,mjs,cjs,py,kt,kts,swift,java,go,rs,sh,sql,vue,svelte,css,html}"
 ---
 
 # Codeflow Coding Standards
