@@ -232,7 +232,7 @@ async function main() {
   if (args["dry-run"]) { console.log(prompt); process.exit(0); }
 
   const reviewer = resolveReviewer(args.reviewer ? String(args.reviewer) : undefined);
-  const model = String(args.model || process.env.CODEFLOW_REVIEW_MODEL || (reviewer === "codex" ? "gpt-6-astra" : "opus"));
+  const model = String(args.model || process.env.CODEFLOW_REVIEW_MODEL || (reviewer === "codex" ? "gpt-6.3-astra" : "opus"));
   const effort = String(args.effort || process.env.CODEFLOW_REVIEW_EFFORT || "high");
   const res = await runReviewer({ reviewer, model, effort, repoRoot, prompt, timeoutSec });
   if (res.code !== 0 || !res.output) { console.error(`ERROR: ${reviewer} exited ${res.code}: ${res.stderr.slice(0, 400)}`); process.exit(2); }

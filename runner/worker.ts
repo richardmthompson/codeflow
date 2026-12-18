@@ -18,7 +18,7 @@ export function loadWorkerConfig(env: Record<string, string | undefined> = proce
     reposDir: env.CODEFLOW_REPOS_DIR || join(home, "repos"), worktreesDir: env.CODEFLOW_WORKTREES_DIR || join(home, "worktrees"),
     logsDir: env.CODEFLOW_LOGS_DIR || join(home, ".codeflow", "logs"),
     reviewDiffPath: env.CODEFLOW_REVIEW_DIFF || join(import.meta.dir, "../bin/review-diff.ts"),
-    builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-5.4"), effort: env.CODEFLOW_EFFORT || "high",
+    builder, model: env.CODEFLOW_MODEL || (builder === "claude" ? "sonnet" : "gpt-6.3-astra"), effort: env.CODEFLOW_EFFORT || "high",
     pollMs: Number(env.CODEFLOW_POLL_MS) || 5000, reconcileMs: Number(env.CODEFLOW_RECONCILE_MS) || 60_000,
     taskTimeoutMs: Number(env.CODEFLOW_TASK_TIMEOUT_MS) || 3_600_000, maxConcurrent: Math.max(1, Number(env.CODEFLOW_MAX_CONCURRENT) || 2),
     reviewMaxKb: Number(env.CODEFLOW_REVIEW_MAX_KB) || 400,
