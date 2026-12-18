@@ -45,13 +45,10 @@ validate_fences() {
 
 emit_fenced() {
   printf '%s\n' "$FENCE_START"
-  awk '
-    NR == 1 && $0 == "---" { fm = 1; next }
-    fm && $0 == "---" { fm = 0; blank = 1; next }
-    fm { next }
-    blank && $0 == "" { blank = 0; next }
-    { blank = 0; print }
-  ' "$1"
+  cat <<EOF
+# Codeflow (Pull On Demand)
+When editing code, CI/workflows, or opening PRs, read \`$1\` (skills: \`/grill\`, \`/review\`, \`/verify\`). Skip for non-coding, design, or general sessions.
+EOF
   printf '%s\n' "$FENCE_END"
 }
 

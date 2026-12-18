@@ -39,11 +39,13 @@ describe("install.sh three-harness user-scope setup", () => {
       expect(readlinkSync(join(home, ".agents/skills/review"))).toBe(join(REPO_ROOT, "plugin/skills/review"));
       expect(readlinkSync(join(home, ".gemini/config/skills/review"))).toBe(join(REPO_ROOT, "plugin/skills/review"));
 
-      // Codex fenced managed section (frontmatter stripped cleanly)
+      // Codex fenced managed section (pull-only pointer so non-coding sessions stay lean)
       const codexAgents = join(home, ".codex/AGENTS.md");
       const firstContent = readFileSync(codexAgents, "utf8");
       expect(firstContent).toContain("<!-- codeflow:start -->");
-      expect(firstContent).toContain(rulesBody);
+      expect(firstContent).toContain(RULES_SRC);
+      expect(firstContent).toContain("/review");
+      expect(firstContent).not.toContain(rulesBody);
       expect(firstContent).not.toContain("trigger: glob");
       expect(firstContent).not.toContain("paths:");
       expect(firstContent).toContain("<!-- codeflow:end -->");
