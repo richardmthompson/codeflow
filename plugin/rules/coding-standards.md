@@ -35,13 +35,14 @@ Apply proportionally. The goal is better code than a bare unprompted model—not
 - Commit reusable tests or compact check scripts only. **Never commit raw machine outputs** (JSON dumps, logs, text captures, SVG data dumps). Keep screenshots only when a human must visually inspect layout.
 
 ## 4. Branch, Cross-Model Review, and Concise PR
-- Work on a feature branch (never commit or push directly to `main`). Use a git worktree when sharing a checkout with other sessions.
+- Work on a feature branch (never commit or push directly to `main`, except repos whose `AGENTS.md` opts into local-verify direct ship, e.g. `arlabs.tech`). Use a git worktree only when sharing a checkout with another active session.
 - Run `/review` (`review-diff`) before opening a PR whenever non-test diff ≥ 60 LOC or touching risky paths (auth, migrations, secrets, CI/deploy, dependencies). Cap at **1 fix round + 1 delta check**; escalate remaining disagreements to the human.
 - Keep PR descriptions **≤ 300 words** (≤ 150 words for small fixes). Open with a 2-sentence plain-English brief (what changed, why, and what the owner decides), then state only:
   1. **Deviations from plan / review catches** (if any)
   2. **How it was verified & anything left unverified**
 - Do **not** write separate implementation walkthrough files.
 - **Tier 1 auto-merge** (`VOX`, `vox-canvas`, `birdie`, `codeflow`): merges on green `codeflow-gate` when not `high-risk`, no `hold`/`do-not-merge` label, and `review-diff: PASS` is in the PR body for ≥ 60 non-test LOC.
-- **Tier 2 (`vox-orchestrator`) / Tier 3 (Richard):** `high-risk` PRs, deploys (`arlabs-tech`, `salesbot`), workflows/rules/deps/security, or strategy/prose.
+- **Direct-ship website (`arlabs.tech`):** Interactive updates verified locally with the owner commit straight to `main`, push, and deploy on sign-off (PRs only for unattended background runs or risky infra).
+- **Tier 2 (`vox-orchestrator`) / Tier 3 (Richard):** `high-risk` PRs, `salesbot` deploys, workflows/rules/deps/security, or strategy/prose.
 - Never include AI attribution trailers in commits or PRs.
 - For unattended background runs on the VPS runner, enqueue tasks via `cf add` / `cf plan` (or `POST /api/tasks` / `POST /api/plan` on `CODEFLOW_API_URL`, default `http://100.111.237.75:8780`); check progress with `cf status`.
